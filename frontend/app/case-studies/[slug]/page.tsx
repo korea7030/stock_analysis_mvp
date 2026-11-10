@@ -2,7 +2,10 @@ import type { Metadata } from "next";
 /* eslint-disable @next/next/no-html-link-for-pages -- Full reload clears AdSense on excluded routes. */
 import { notFound } from "next/navigation";
 import { ArticleByline, ArticleTrustPanel } from "../../ArticleTrustPanel";
+import { EditorialHeader } from "../../EditorialHeader";
+import { RelatedArticleList } from "../../RelatedArticleList";
 import { buildArticleJsonLd, formatEditorialDate, serializeJsonLd } from "../../editorialData";
+import { getRelatedArticles } from "../../relatedArticles";
 import { caseStudies, caseStudyPath } from "../caseStudyData";
 import { siteConfig } from "../../siteConfig";
 import { PublisherAdSense } from "../../PublisherAdSense";
@@ -48,11 +51,15 @@ export default async function CaseStudyPage({ params }: CaseStudyPageProps) {
   const study = getCaseStudy(slug);
   if (!study) notFound();
   const jsonLd = buildArticleJsonLd({ ...study, path: caseStudyPath(study.slug) });
+  const relatedArticles = getRelatedArticles("case-study", study.slug);
 
   return (
     <main className="min-h-screen bg-slate-50">
       <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: serializeJsonLd(jsonLd) }} />
       <PublisherAdSense />
+      <div className="mx-auto max-w-7xl px-4 pt-2 sm:px-6">
+        <EditorialHeader current="case-studies" />
+      </div>
       <article className="mx-auto max-w-3xl px-4 py-10 sm:px-6">
         <div className="flex flex-wrap items-center gap-3 text-sm">
           <a href="/case-studies" className="font-medium text-blue-700 hover:underline">
@@ -89,6 +96,7 @@ export default async function CaseStudyPage({ params }: CaseStudyPageProps) {
         </div>
 
         <ArticleTrustPanel article={study} />
+        <RelatedArticleList articles={relatedArticles} />
 
         <footer className="mt-10 rounded-lg border border-slate-200 bg-white p-5 text-sm leading-6 text-slate-600">
           <p>
