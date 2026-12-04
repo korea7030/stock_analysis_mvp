@@ -4,10 +4,12 @@ import { notFound } from "next/navigation";
 import { ArticleByline, ArticleTrustPanel } from "../../ArticleTrustPanel";
 import { EditorialHeader } from "../../EditorialHeader";
 import { RelatedArticleList } from "../../RelatedArticleList";
+import { caseStudyPath } from "../../case-studies/caseStudyData";
 import { buildToolUrl } from "../../deploymentConfig";
 import { buildArticleJsonLd, formatEditorialDate, serializeJsonLd } from "../../editorialData";
 import { getRelatedArticles } from "../../relatedArticles";
 import { guideArticles, guidePath } from "../guideData";
+import type { GuideArticle } from "../guideData";
 import { siteConfig } from "../../siteConfig";
 import { PublisherAdSense } from "../../PublisherAdSense";
 
@@ -19,7 +21,7 @@ type GuidePageProps = {
 
 export const dynamicParams = false;
 
-function getGuide(slug: string) {
+function getGuide(slug: string): GuideArticle | undefined {
   return guideArticles.find((article) => article.slug === slug);
 }
 
@@ -92,6 +94,13 @@ export default async function GuidePage({ params }: GuidePageProps) {
                 {section.body.map((paragraph) => (
                   <p key={paragraph}>{paragraph}</p>
                 ))}
+                {section.caseStudy && (
+                  <p>
+                    <a className="font-medium text-blue-700 underline" href={caseStudyPath(section.caseStudy.slug)}>
+                      {section.caseStudy.label}
+                    </a>
+                  </p>
+                )}
               </div>
             </section>
           ))}
