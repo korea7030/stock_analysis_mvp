@@ -9,8 +9,8 @@
     "lint": "eslint app next.config.ts"
   },
   "dependencies": {
-    "dompurify": "^3.3.2",
-    "next": "16.4.3",
+    "dompurify": "^3.5.1",
+    "next": "16.4.6",
     "react": "19.2.0",
     "react-dom": "19.2.0",
     "recharts": "^2.15.4"
