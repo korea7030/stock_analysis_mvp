@@ -169,6 +169,12 @@ async def analyze(
 
     except ValueError as e:
         message = str(e)
+        if _is_unmapped_ticker(e, normalized_ticker):
+            return _error_response(
+                status_code=404,
+                code="not_found",
+                message="해당 종목을 찾을 수 없습니다",
+            )
         if "Could not find any filings" in message or "Could not find filing for" in message:
             return _error_response(
                 status_code=404,
@@ -328,8 +334,9 @@ async def analyze_stream(
         normalized_ticker = _normalize_ticker(ticker)
         normalized_form = _normalize_form(form)
     except ValueError as validation_error:
+        payload = json.dumps({"type": "error", "code": "validation_error", "message": str(validation_error)})
+
         async def _validation_err():
-            payload = json.dumps({"type": "error", "code": "validation_error", "message": str(validation_error)})
             yield f"data: {payload}\n\n"
         return StreamingResponse(_validation_err(), media_type="text/event-stream")
 
@@ -399,7 +406,10 @@ async def analyze_stream(
             elif event["type"] == "_error":
                 exc = event["exc"]
                 message = str(exc)
-                if "Could not find any filings" in message or "Could not find filing for" in message:
+                if _is_unmapped_ticker(exc, normalized_ticker):
+                    code, status = "not_found", 404
+                    message = "해당 종목을 찾을 수 없습니다"
+                elif "Could not find any filings" in message or "Could not find filing for" in message:
                     code, status = "not_found", 404
                     message = "해당 보고서를 찾을 수 없습니다"
                 else:
@@ -894,6 +904,12 @@ def _error_response(
     if details is not None:
         payload["details"] = details
     return JSONResponse(status_code=status_code, content=payload, headers=headers)
+
+
+def _is_unmapped_ticker(exc: Exception, ticker: str) -> bool:
+    return isinstance(exc, ValueError) and str(exc).startswith(
+        f"Ticker {ticker!r} is invalid and cannot be mapped to a CIK."
+    )
 
 
 def _normalize_ticker(ticker: str) -> str:
