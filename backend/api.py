@@ -96,6 +96,16 @@ app.add_middleware(
 )
 
 
+def _exhibit_options(form: str, accession_number: str | None, document: str | None) -> dict[str, str]:
+    if accession_number is None and document is None:
+        return {}
+    if (form != "8-K" or not accession_number or not document
+            or not re.fullmatch(r"[0-9]{10}-[0-9]{2}-[0-9]{6}", accession_number)
+            or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,190}\.html?", document)):
+        raise ValueError("8-K 공시번호와 HTML 첨부 파일명을 함께 지정하세요.")
+    return {"accession_number": accession_number, "document": document}
+
+
 @app.get(
     "/analyze",
     response_model=AnalyzeResponse,
@@ -106,6 +116,8 @@ async def analyze(
     request: Request,
     ticker: str = Query(...),
     form: str = Query("10-Q"),
+    accession_number: Optional[str] = None,
+    document: Optional[str] = None,
 ):
     """
     예시 요청:
@@ -114,6 +126,7 @@ async def analyze(
     try:
         normalized_ticker = _normalize_ticker(ticker)
         normalized_form = _normalize_form(form)
+        exhibit = _exhibit_options(normalized_form, accession_number, document)
     except ValueError as validation_error:
         return _error_response(
             status_code=422,
@@ -122,23 +135,25 @@ async def analyze(
         )
 
     cache_key = f"analyze:{normalized_ticker}:{normalized_form}"
+    if exhibit:
+        cache_key += f":exhibit:{accession_number}:{document}"
     cached_payload = _load_analyze_cache(cache_key)
-    if cached_payload is not None:
+    if cached_payload is not None and not exhibit:
         cached_payload = _prepare_cached_analyze_payload(
             cached_payload,
             ticker=normalized_ticker,
             form=normalized_form,
             cache_key=cache_key,
         )
-        if cached_payload is not None:
-            if not _has_financial_data(cached_payload):
-                return _error_response(
-                    status_code=422,
-                    code="no_financial_data",
-                    message="해당 보고서에는 재무제표/지표 데이터가 없습니다. 다른 보고서를 선택해 주세요.",
-                )
-            print(f"[cache] kind=analyze cache_hit=true key={cache_key}")
-            return cached_payload
+    if cached_payload is not None:
+        if not _has_financial_data(cached_payload):
+            return _error_response(
+                status_code=422,
+                code="no_financial_data",
+                message="해당 보고서에는 재무제표/지표 데이터가 없습니다. 다른 보고서를 선택해 주세요.",
+            )
+        print(f"[cache] kind=analyze cache_hit=true key={cache_key}")
+        return cached_payload
 
     rate_limit_response = _check_analyze_rate_limit(
         request,
@@ -151,7 +166,7 @@ async def analyze(
     print(f"[cache] kind=analyze cache_hit=false key={cache_key}")
 
     try:
-        schema = run_analysis(normalized_ticker, normalized_form)
+        schema = run_analysis(normalized_ticker, normalized_form, **exhibit)
 
         response_model = _build_analyze_response_model(schema, normalized_ticker, normalized_form)
         response_payload = _model_to_dict(response_model)
@@ -164,9 +179,14 @@ async def analyze(
             )
 
         _save_analyze_cache(cache_key, response_payload)
-        _save_metrics_to_history(normalized_ticker, normalized_form, schema)
+        if not exhibit:
+            _save_metrics_to_history(normalized_ticker, normalized_form, schema)
         return response_payload
 
+    except LookupError as e:
+        if exhibit and type(e) is LookupError:
+            return _error_response(status_code=404, code="not_found", message=str(e))
+        raise
     except ValueError as e:
         message = str(e)
         if _is_unmapped_ticker(e, normalized_ticker):
@@ -329,10 +349,13 @@ async def analyze_stream(
     request: Request,
     ticker: str = Query(...),
     form: str = Query("10-Q"),
+    accession_number: Optional[str] = None,
+    document: Optional[str] = None,
 ):
     try:
         normalized_ticker = _normalize_ticker(ticker)
         normalized_form = _normalize_form(form)
+        exhibit = _exhibit_options(normalized_form, accession_number, document)
     except ValueError as validation_error:
         payload = json.dumps({"type": "error", "code": "validation_error", "message": str(validation_error)})
 
@@ -341,25 +364,27 @@ async def analyze_stream(
         return StreamingResponse(_validation_err(), media_type="text/event-stream")
 
     cache_key = f"analyze:{normalized_ticker}:{normalized_form}"
+    if exhibit:
+        cache_key += f":exhibit:{accession_number}:{document}"
     cached_payload = _load_analyze_cache(cache_key)
-    if cached_payload is not None:
+    if cached_payload is not None and not exhibit:
         cached_payload = _prepare_cached_analyze_payload(
             cached_payload,
             ticker=normalized_ticker,
             form=normalized_form,
             cache_key=cache_key,
         )
-        if cached_payload is not None:
-            if not _has_financial_data(cached_payload):
-                async def _no_data_cached():
-                    payload = json.dumps({"type": "error", "code": "no_financial_data", "message": "해당 보고서에는 재무제표/지표 데이터가 없습니다. 다른 보고서를 선택해 주세요."})
-                    yield f"data: {payload}\n\n"
-                return StreamingResponse(_no_data_cached(), media_type="text/event-stream")
+    if cached_payload is not None:
+        if not _has_financial_data(cached_payload):
+            async def _no_data_cached():
+                payload = json.dumps({"type": "error", "code": "no_financial_data", "message": "해당 보고서에는 재무제표/지표 데이터가 없습니다. 다른 보고서를 선택해 주세요."})
+                yield f"data: {payload}\n\n"
+            return StreamingResponse(_no_data_cached(), media_type="text/event-stream")
 
-            async def _cached():
-                yield f"data: {json.dumps({'type': 'progress', 'message': '캐시에서 로드 중...'})}\n\n"
-                yield f"data: {json.dumps({'type': 'result', 'data': cached_payload})}\n\n"
-            return StreamingResponse(_cached(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+        async def _cached():
+            yield f"data: {json.dumps({'type': 'progress', 'message': '캐시에서 로드 중...'})}\n\n"
+            yield f"data: {json.dumps({'type': 'result', 'data': cached_payload})}\n\n"
+        return StreamingResponse(_cached(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
     rate_limit_error = _check_analyze_rate_limit_payload(
         request,
@@ -382,7 +407,7 @@ async def analyze_stream(
             def _on_progress(msg: str) -> None:
                 event_queue.put({"type": "progress", "message": msg})
 
-            schema = run_analysis(normalized_ticker, normalized_form, progress_cb=_on_progress)
+            schema = run_analysis(normalized_ticker, normalized_form, progress_cb=_on_progress, **exhibit)
             event_queue.put({"type": "_schema", "schema": schema})
         except Exception as exc:
             event_queue.put({"type": "_error", "exc": exc})
@@ -406,7 +431,9 @@ async def analyze_stream(
             elif event["type"] == "_error":
                 exc = event["exc"]
                 message = str(exc)
-                if _is_unmapped_ticker(exc, normalized_ticker):
+                if exhibit and type(exc) is LookupError:
+                    code, status = "not_found", 404
+                elif _is_unmapped_ticker(exc, normalized_ticker):
                     code, status = "not_found", 404
                     message = "해당 종목을 찾을 수 없습니다"
                 elif "Could not find any filings" in message or "Could not find filing for" in message:
@@ -427,7 +454,8 @@ async def analyze_stream(
                     break
 
                 _save_analyze_cache(cache_key, response_payload)
-                _save_metrics_to_history(normalized_ticker, normalized_form, schema)
+                if not exhibit:
+                    _save_metrics_to_history(normalized_ticker, normalized_form, schema)
                 yield f"data: {json.dumps({'type': 'result', 'data': response_payload})}\n\n"
                 break
 
@@ -815,7 +843,7 @@ def _load_analyze_cache(cache_key: str) -> dict[str, Any] | None:
 
 
 def _save_analyze_cache(cache_key: str, payload: dict[str, Any]) -> None:
-    cache_payload = _with_latest_cache_marker(payload)
+    cache_payload = payload if ":exhibit:" in cache_key else _with_latest_cache_marker(payload)
     _analyze_cache.set(cache_key, cache_payload, ANALYZE_CACHE_TTL_S)
     save_response_cache(
         cache_key=cache_key,

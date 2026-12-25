@@ -705,7 +705,39 @@ def _maybe_reverse_by_year_order(values: list[float], year_order: list[int]) -> 
     return values
 
 
-def _find_row_values(table_html: str | None, keywords: list[str]) -> list[float]:
+def _quarter_values(soup: BeautifulSoup, row) -> list[float]:
+    # SEC headers often span multiple cells for currency symbols and spacing.
+    def spans(tr):
+        start = 0
+        for cell in tr.find_all(["td", "th"], recursive=False):
+            width = str(cell.get("colspan", "1"))
+            if not re.fullmatch(r"[1-9][0-9]{0,3}", width) or cell.get("rowspan", "1") != "1":
+                return
+            end = start + int(width)
+            yield start, end, cell
+            start = end
+
+    groups = []
+    for header in soup.find_all("tr")[:10]:
+        for left, right, cell in spans(header):
+            label = " ".join(cell.stripped_strings).lower()
+            if re.match(r"^(?:(?:three|3)\s+months|quarter)\s+ended\b", label):
+                groups.append((left, right))
+    if len(groups) != 1:
+        return []
+    left, right = groups[0]
+    numbers = {id(cell): value for cell, value in _iter_row_numeric_cells(row)}
+    values = [numbers[id(cell)] for start, end, cell in spans(row)
+              if left <= start and end <= right and id(cell) in numbers]
+    for header in soup.find_all("tr")[:10]:
+        years = [int(cell.get_text(strip=True)) for start, end, cell in spans(header)
+                 if left <= start and end <= right and _year_re.fullmatch(cell.get_text(strip=True))]
+        if len(years) == 2 and len(values) == 2 and years[0] != years[1]:
+            return _maybe_reverse_by_year_order(values, years)
+    return []
+
+
+def _find_row_values(table_html: str | None, keywords: list[str], *, quarterly: bool = False) -> list[float]:
     if not table_html:
         return []
     soup = BeautifulSoup(table_html, "lxml")
@@ -715,6 +747,10 @@ def _find_row_values(table_html: str | None, keywords: list[str]) -> list[float]
         if not text:
             continue
         if any(k in text for k in keywords):
+            if quarterly:
+                if _row_numeric_values(row):
+                    return _quarter_values(soup, row)
+                continue
             values = _row_numeric_values(row)
             if values:
                 return _maybe_reverse_by_year_order(values, year_order)
@@ -742,6 +778,8 @@ def extract_metrics(
     income_html: str | None,
     balance_html: str | None,
     cashflow_html: str | None,
+    *,
+    quarterly: bool = False,
 ) -> MetricsDict:
     revenue_vals = _find_row_values(
         income_html,
@@ -753,8 +791,9 @@ def extract_metrics(
             "sales",
             "turnover",
         ],
+        quarterly=quarterly,
     )
-    gross_profit_vals = _find_row_values(income_html, ["gross profit", "gross margin"])
+    gross_profit_vals = _find_row_values(income_html, ["gross profit", "gross margin"], quarterly=quarterly)
     operating_income_vals = _find_row_values(
         income_html,
         [
@@ -762,6 +801,7 @@ def extract_metrics(
             "income from operations",
             "operating profit",
         ],
+        quarterly=quarterly,
     )
     net_income_vals = _find_row_values(
         income_html,
@@ -774,8 +814,9 @@ def extract_metrics(
             "profit attributable",
             "loss attributable",
         ],
+        quarterly=quarterly,
     )
-    eps_vals = _find_row_values(income_html, ["earnings per share", "basic earnings per share", "eps"])
+    eps_vals = _find_row_values(income_html, ["earnings per share", "basic earnings per share", "eps"], quarterly=quarterly)
 
     cash_vals = _find_row_values(balance_html, ["cash and cash equivalents", "cash equivalents", "cash"])
     assets_vals = _find_row_values(balance_html, ["total assets"])
@@ -796,14 +837,14 @@ def extract_metrics(
         "net cash from operating activities",
         "net cash used in operating activities",
         "operating activities",
-    ])
+    ], quarterly=quarterly)
     capex_vals = _find_row_values(cashflow_html, [
         "capital expenditures",
         "purchase of property",
         "purchases of property",
         "additions to property",
         "capex",
-    ])
+    ], quarterly=quarterly)
 
     metrics = {
         "revenue": _metric_payload(revenue_vals),
@@ -857,6 +898,9 @@ def run_analysis(
     ticker: str,
     form: str = "10-Q",
     progress_cb: "Callable[[str], None] | None" = None,
+    *,
+    accession_number: str | None = None,
+    document: str | None = None,
 ) -> dict[str, Any]:
     def _emit(msg: str) -> None:
         if progress_cb is not None:
@@ -865,7 +909,12 @@ def run_analysis(
     dl = get_sec_downloader()
 
     _emit("SEC EDGAR에서 공시 검색 중...")
-    html, filing_meta, source_url = _get_best_filing_html(dl, ticker=ticker, form=form)
+    if accession_number is None and document is None:
+        html, filing_meta, source_url = _get_best_filing_html(dl, ticker=ticker, form=form)
+    else:
+        html, filing_meta, source_url = _get_exact_exhibit(
+            dl, ticker=ticker, form=form, accession_number=accession_number, document=document
+        )
 
     _emit("재무제표 파싱 중...")
     income_html, balance_html, cashflow_html = extract_raw_tables(html)
@@ -882,7 +931,9 @@ def run_analysis(
         meta["accession_number"] = getattr(filing_meta, "accession_number", None)
     if source_url:
         meta["source_url"] = source_url
-    schema["metrics"] = extract_metrics(income_html, balance_html, cashflow_html)
+    schema["metrics"] = extract_metrics(
+        income_html, balance_html, cashflow_html, quarterly=accession_number is not None
+    )
     schema["sections"] = extract_sections(html, form, ticker, meta)
     schema["tables"] = {
         "income_statement": income_html,
@@ -892,6 +943,34 @@ def run_analysis(
 
     _emit("완료")
     return schema
+
+
+def _get_exact_exhibit(
+    dl: object, *, ticker: str, form: str, accession_number: str | None, document: str | None
+) -> tuple[str, object, str]:
+    if (
+        form != "8-K"
+        or not accession_number
+        or not re.fullmatch(r"[0-9]{10}-[0-9]{2}-[0-9]{6}", accession_number)
+        or not document
+        or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,190}\.html?", document)
+    ):
+        raise ValueError("8-K 공시번호와 HTML 첨부 파일명을 함께 지정하세요.")
+
+    # Resolve through the ticker's SEC records, never a caller-supplied URL.
+    filings = sec_get_filing_metadatas(dl, ticker=ticker, form=form, limit=100)
+    for filing in filings:
+        if filing.accession_number != accession_number:
+            continue
+        cik = str(filing.cik)
+        url = f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{accession_number.replace('-', '')}/{document}"
+        primary = getattr(filing, "primary_doc_url", None)
+        if not primary or primary.split("?")[0].endswith("/" + document):
+            break
+        if url not in sec_get_exhibit_urls(cik=cik, accession_number=accession_number):
+            break
+        return sec_download_filing_url(dl, url=url), filing, url
+    raise LookupError("지정한 공시 또는 첨부 문서를 찾을 수 없습니다.")
 
 
 def _get_best_filing_html(
