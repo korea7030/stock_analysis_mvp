@@ -162,7 +162,8 @@ export default function SecFilingDashboard({
   const [error, setError] = useState<string | null>(null);
   const [errorCode, setErrorCode] = useState<string | null>(null);
   const [inputError, setInputError] = useState<string | null>(null);
-  const [pendingAutoAnalyze, setPendingAutoAnalyze] = useState(false);
+  const [pendingAutoAnalyze, setPendingAutoAnalyze] = useState<boolean | URLSearchParams>(false);
+  const [pinnedLabel, setPinnedLabel] = useState("");
   const [favorites, setFavorites] = useState<string[]>([]);
   const [recent, setRecent] = useState<string[]>([]);
 
@@ -185,6 +186,7 @@ export default function SecFilingDashboard({
   const defaultApiBase =
     process.env.NEXT_PUBLIC_API_BASE_URL || "http://localhost:8000";
   const [apiBaseUrl, setApiBaseUrl] = useState(defaultApiBase);
+  const [configReady, setConfigReady] = useState(false);
   const localFallbackBase = "http://localhost:8000";
 
   const normalizeBaseUrl = (value: string) =>
@@ -242,6 +244,8 @@ export default function SecFilingDashboard({
         if (process.env.NODE_ENV !== "production") {
           console.warn("Runtime config load failed", err);
         }
+      } finally {
+        if (active) setConfigReady(true);
       }
     }
 
@@ -259,7 +263,7 @@ export default function SecFilingDashboard({
     const f = params.get("form")?.trim();
     if (t) setTicker(t);
     if (isFilingForm(f)) setForm(f);
-    if (t) setPendingAutoAnalyze(true);
+    if (t) setPendingAutoAnalyze(params);
   }, []);
 
   useEffect(() => {
@@ -403,15 +407,15 @@ export default function SecFilingDashboard({
   );
 
   useEffect(() => {
-    if (!pendingAutoAnalyze) return;
+    if (!pendingAutoAnalyze || !configReady) return;
     if (!ticker.trim()) return;
     if (!isValidBaseUrl(normalizeBaseUrl(apiBaseUrl))) return;
     setPendingAutoAnalyze(false);
-    analyze();
+    analyze(pendingAutoAnalyze === true ? undefined : pendingAutoAnalyze);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pendingAutoAnalyze, ticker, form, apiBaseUrl]);
+  }, [pendingAutoAnalyze, ticker, form, apiBaseUrl, configReady]);
 
-  function analyze() {
+  function analyze(params = new URLSearchParams()) {
     if (!ticker.trim()) {
       setInputError("Ticker를 입력하세요");
       return;
@@ -425,7 +429,12 @@ export default function SecFilingDashboard({
     const baseUrl = normalizeBaseUrl(apiBaseUrl);
     const encodedTicker = encodeURIComponent(ticker.trim());
     const encodedForm = encodeURIComponent(form);
-    const url = `${baseUrl}/analyze/stream?ticker=${encodedTicker}&form=${encodedForm}`;
+    const pinned = params.has("accession_number") || params.has("document");
+    const accession = params.get("accession_number") ?? "";
+    const documentName = params.get("document") ?? "";
+    const extra = pinned ? "&" + new URLSearchParams({ accession_number: accession, document: documentName }) : "";
+    const url = `${baseUrl}/analyze/stream?ticker=${encodedTicker}&form=${encodedForm}${extra}`;
+    setPinnedLabel(pinned ? documentName : "");
 
     const es = new EventSource(url);
 
@@ -444,6 +453,12 @@ export default function SecFilingDashboard({
         setCurrentStepMsg(parsed.message);
       } else if (parsed.type === "result" && parsed.data) {
         es.close();
+        if (pinned && (!accession || !documentName || parsed.data.meta.accession_number !== accession ||
+            !parsed.data.meta.source_url?.endsWith("/" + documentName))) {
+          setError("요청한 첨부 문서와 조회 결과가 다릅니다. 공시 원문을 확인하세요.");
+          setLoading(false);
+          return;
+        }
         setData(parsed.data);
         setLoading(false);
         const upperTicker = ticker.trim().toUpperCase();
@@ -475,7 +490,7 @@ export default function SecFilingDashboard({
   };
 
   useEffect(() => {
-    if (!data) return;
+    if (!data || pinnedLabel) return;
     const resolvedTicker = data.meta.ticker || ticker;
     const resolvedForm = data.meta.report_type || form;
     const baseUrl = normalizeBaseUrl(apiBaseUrl);
@@ -488,7 +503,7 @@ export default function SecFilingDashboard({
       .finally(() => setHistoryLoading(false));
     setAiSummary(null);
     setAiSummaryError(null);
-  }, [data, apiBaseUrl, form, ticker]);
+  }, [data, apiBaseUrl, form, ticker, pinnedLabel]);
 
   const formatPct = (value: number | null | undefined) => {
     if (value == null) return "N/A";
@@ -686,11 +701,11 @@ export default function SecFilingDashboard({
             </div>
 
             <button
-              onClick={analyze}
+              onClick={() => analyze()}
               className="sm:ml-auto bg-black text-white px-5 py-2 rounded hover:bg-gray-800 disabled:opacity-60 w-full sm:w-auto"
               disabled={loading}
             >
-              {loading ? "분석 중..." : "분석"}
+              {loading ? "분석 중..." : pinnedLabel ? "최신 공시 분석" : "분석"}
             </button>
           </div>
         </div>
@@ -822,6 +837,7 @@ export default function SecFilingDashboard({
                     <span>{data.meta.report_type ?? "-"}</span>
                     <span>기준일 {data.meta.period_end ?? "-"}</span>
                     <span>단위 {data.meta.unit ?? "-"}</span>
+                    {pinnedLabel && <strong className="break-all text-blue-800">지정 8-K · {pinnedLabel} · 손익·현금흐름 요약은 3개월 단독 기준 (누적 제외)</strong>}
                   </div>
                   {(data.meta.filing_date || data.meta.accession_number) && (
                     <p className="mt-1 text-xs text-gray-400">
@@ -849,7 +865,7 @@ export default function SecFilingDashboard({
                 </div>
 
 
-                <div className="bg-gradient-to-r from-violet-50 to-indigo-50 border border-violet-100 rounded-xl p-5">
+                {!pinnedLabel && <div className="bg-gradient-to-r from-violet-50 to-indigo-50 border border-violet-100 rounded-xl p-5">
                   <div className="flex items-center justify-between gap-3 mb-3">
                     <div className="flex items-center gap-2">
                       <span className="text-base font-semibold text-violet-900">AI 재무 요약</span>
@@ -889,7 +905,7 @@ export default function SecFilingDashboard({
                   {!aiSummary && !aiSummaryLoading && !aiSummaryError && (
                     <p className="text-xs text-violet-400">버튼을 눌러 AI 인사이트를 생성하세요</p>
                   )}
-                </div>
+                </div>}
 
                 {hasChartData && chartData && (
                   <div className="bg-white rounded-xl shadow p-5">
@@ -1003,7 +1019,8 @@ export default function SecFilingDashboard({
                       </>
                     )}
 
-                    {activeTab === "trend" && (
+                    {activeTab === "trend" && pinnedLabel && <p>지정 공시는 최신 조회 이력과 비교하지 않습니다.</p>}
+                    {activeTab === "trend" && !pinnedLabel && (
                       <div>
                         <p className="text-xs text-slate-400 mb-3">
                           트렌드는 이 서비스에 저장된 동일 티커/보고서 조회 이력을 기준으로 표시됩니다. 전체 과거 공시를 자동으로 소급 분석한 결과가 아닙니다.

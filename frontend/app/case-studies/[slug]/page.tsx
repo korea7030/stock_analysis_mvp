@@ -92,6 +92,18 @@ export default async function CaseStudyPage({ params }: CaseStudyPageProps) {
           </h1>
           <p className="mt-4 text-base leading-7 text-slate-600">{study.description}</p>
           <ArticleByline article={study} />
+          {isAlphabet && (
+            <div className="mt-4 flex flex-wrap gap-4 text-sm font-medium text-blue-700">
+              {study.sources.filter((source) => source.documentType.includes("Exhibit 99.1")).map((source) => (
+                <a key={source.url} className="underline underline-offset-4" href={buildToolUrl({
+                  ticker: "GOOGL", form: "8-K", accession_number: source.accessionNumber,
+                  document: new URL(source.url).pathname.split("/").pop(),
+                })}>
+                  {source.publishedAt?.startsWith("2026-07") ? "2분기" : "3분기"} 실적표 열기
+                </a>
+              ))}
+            </div>
+          )}
         </header>
 
         <div className="mt-8 space-y-8">
@@ -120,7 +132,7 @@ export default async function CaseStudyPage({ params }: CaseStudyPageProps) {
             </a>
             <p className="mt-2">
               {isAlphabet
-                ? "분석 도구는 최신 10-Q를 조회합니다. 이 글의 2026년 2분기 수치를 검증하려면 위 1차 출처의 8-K 첨부자료와 10-Q를 확인하세요."
+                ? "최신 10-Q는 이 글의 분석 기간과 다를 수 있습니다. 분기별 현금흐름은 글 상단의 2분기·3분기 실적표에서 확인하세요."
                 : "최신 10-Q는 이 글에서 분석한 기간과 다를 수 있습니다. 당시 수치는 위 1차 출처의 공시 원문에서 확인하세요."}
             </p>
           </aside>
