@@ -19,6 +19,14 @@ type CaseStudyPageProps = {
 
 export const dynamicParams = false;
 
+const quarterlyFilers = new Map([
+  ["googl-2026-q2-8k-cash-flow-comparison", { ticker: "GOOGL", name: "Alphabet" }],
+  ["pltr-2026-q2-filing-date-vs-report-period", { ticker: "PLTR", name: "Palantir" }],
+  ["aapl-2026-q3-balance-sheet-date-order", { ticker: "AAPL", name: "Apple" }],
+  ["amd-2026-q2-income-statement-periods", { ticker: "AMD", name: "AMD" }],
+  ["ionq-8k-10q-warrant-liability", { ticker: "IONQ", name: "IonQ" }],
+]);
+
 function getCaseStudy(slug: string) {
   return caseStudies.find((study) => study.slug === slug);
 }
@@ -53,6 +61,7 @@ export default async function CaseStudyPage({ params }: CaseStudyPageProps) {
   if (!study) notFound();
   const jsonLd = buildArticleJsonLd({ ...study, path: caseStudyPath(study.slug) });
   const relatedArticles = getRelatedArticles("case-study", study.slug);
+  const filer = quarterlyFilers.get(study.slug);
 
   return (
     <main className="min-h-screen bg-slate-50">
@@ -97,17 +106,18 @@ export default async function CaseStudyPage({ params }: CaseStudyPageProps) {
         </div>
 
         <ArticleTrustPanel article={study} />
-        {study.slug === "googl-2026-q2-8k-cash-flow-comparison" && (
+        {filer && (
           <aside className="mt-6 border-l-2 border-slate-300 pl-4 text-sm leading-6 text-slate-700">
             <a
               className="font-medium text-blue-700 underline underline-offset-4"
-              href={buildToolUrl({ ticker: "GOOGL", form: "10-Q" })}
+              href={buildToolUrl({ ticker: filer.ticker, form: "10-Q" })}
             >
-              Alphabet 최신 10-Q 조회
+              {filer.name} 최신 10-Q 조회
             </a>
             <p className="mt-2">
-              분석 도구는 최신 10-Q를 조회합니다. 이 글의 2026년 2분기 수치를 검증하려면
-              위 1차 출처의 8-K 첨부자료와 10-Q를 확인하세요.
+              {filer.ticker === "GOOGL"
+                ? "분석 도구는 최신 10-Q를 조회합니다. 이 글의 2026년 2분기 수치를 검증하려면 위 1차 출처의 8-K 첨부자료와 10-Q를 확인하세요."
+                : "최신 10-Q는 이 글에서 분석한 기간과 다를 수 있습니다. 당시 수치는 위 1차 출처의 공시 원문에서 확인하세요."}
             </p>
           </aside>
         )}
