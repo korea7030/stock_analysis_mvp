@@ -3,6 +3,7 @@ import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import { ArticleByline, ArticleTrustPanel } from "../../ArticleTrustPanel";
 import { EditorialHeader } from "../../EditorialHeader";
+import { buildToolUrl } from "../../deploymentConfig";
 import { RelatedArticleList } from "../../RelatedArticleList";
 import { buildArticleJsonLd, formatEditorialDate, serializeJsonLd } from "../../editorialData";
 import { getRelatedArticles } from "../../relatedArticles";
@@ -96,6 +97,20 @@ export default async function CaseStudyPage({ params }: CaseStudyPageProps) {
         </div>
 
         <ArticleTrustPanel article={study} />
+        {study.slug === "googl-2026-q2-8k-cash-flow-comparison" && (
+          <aside className="mt-6 border-l-2 border-slate-300 pl-4 text-sm leading-6 text-slate-700">
+            <a
+              className="font-medium text-blue-700 underline underline-offset-4"
+              href={buildToolUrl({ ticker: "GOOGL", form: "10-Q" })}
+            >
+              Alphabet 최신 10-Q 조회
+            </a>
+            <p className="mt-2">
+              분석 도구는 최신 10-Q를 조회합니다. 이 글의 2026년 2분기 수치를 검증하려면
+              위 1차 출처의 8-K 첨부자료와 10-Q를 확인하세요.
+            </p>
+          </aside>
+        )}
         <RelatedArticleList articles={relatedArticles} />
 
         <footer className="mt-10 rounded-lg border border-slate-200 bg-white p-5 text-sm leading-6 text-slate-600">
