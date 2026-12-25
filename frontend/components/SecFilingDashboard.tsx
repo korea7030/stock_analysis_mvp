@@ -288,9 +288,19 @@ export default function SecFilingDashboard({
     setRecent((prev) => prev.filter((x) => x !== upper));
   }
 
+  function clearExhibitQuery() {
+    const url = new URL(window.location.href);
+    if (!url.searchParams.has("accession_number") && !url.searchParams.has("document")) return;
+    url.searchParams.delete("accession_number");
+    url.searchParams.delete("document");
+    window.history.replaceState(window.history.state, "", url);
+    setPendingAutoAnalyze(false);
+  }
+
   function selectTicker(t: string) {
     const upper = t.trim().toUpperCase();
     if (!upper) return;
+    clearExhibitQuery();
     setTicker(upper);
     setInputError(null);
     setPendingAutoAnalyze(true);
@@ -416,6 +426,7 @@ export default function SecFilingDashboard({
   }, [pendingAutoAnalyze, ticker, form, apiBaseUrl, configReady]);
 
   function analyze(params = new URLSearchParams()) {
+    if (!params.has("accession_number") && !params.has("document")) clearExhibitQuery();
     if (!ticker.trim()) {
       setInputError("Ticker를 입력하세요");
       return;
@@ -592,25 +603,25 @@ export default function SecFilingDashboard({
     ? [
         {
           name: "Revenue",
-          current: data.metrics.revenue?.current ?? 0,
-          previous: data.metrics.revenue?.previous ?? 0,
+          current: data.metrics.revenue?.current ?? null,
+          previous: data.metrics.revenue?.previous ?? null,
         },
         {
           name: "Net Income",
-          current: data.metrics.net_income?.current ?? 0,
-          previous: data.metrics.net_income?.previous ?? 0,
+          current: data.metrics.net_income?.current ?? null,
+          previous: data.metrics.net_income?.previous ?? null,
         },
         {
           name: "FCF",
-          current: data.metrics.free_cash_flow?.current ?? 0,
-          previous: data.metrics.free_cash_flow?.previous ?? 0,
+          current: data.metrics.free_cash_flow?.current ?? null,
+          previous: data.metrics.free_cash_flow?.previous ?? null,
         },
       ]
     : null;
 
   const hasChartData =
     chartData !== null &&
-    chartData.some((d) => d.current !== 0 || d.previous !== 0);
+    chartData.some((d) => d.current !== null || d.previous !== null);
 
   return (
     <main className="min-h-screen bg-slate-50">
@@ -665,6 +676,7 @@ export default function SecFilingDashboard({
                 id="ticker-input"
                 value={ticker}
                 onChange={(e) => {
+                  clearExhibitQuery();
                   setTicker(e.target.value.toUpperCase());
                   if (inputError) setInputError(null);
                 }}
@@ -692,7 +704,7 @@ export default function SecFilingDashboard({
                       type="radio"
                       name="filing-form"
                       checked={form === f}
-                      onChange={() => setForm(f)}
+                      onChange={() => { clearExhibitQuery(); setForm(f); }}
                     />
                     {f}
                   </label>
@@ -770,6 +782,7 @@ export default function SecFilingDashboard({
                     key={f}
                     type="button"
                     onClick={() => {
+                      clearExhibitQuery();
                       setForm(f);
                       setPendingAutoAnalyze(true);
                     }}
@@ -951,6 +964,13 @@ export default function SecFilingDashboard({
                         <Bar dataKey="previous" name="previous" fill="#bfdbfe" radius={[4, 4, 0, 0]} />
                       </BarChart>
                     </ResponsiveContainer>
+                    {chartData.map(({ name, current, previous }) =>
+                      current === null || previous === null ? (
+                        <p key={name} className="text-xs text-slate-600">
+                          {name} · {current === null && previous === null ? "당기 및 전기" : current === null ? "당기" : "전기"} 자료 없음
+                        </p>
+                      ) : null
+                    )}
                   </div>
                 )}
 
