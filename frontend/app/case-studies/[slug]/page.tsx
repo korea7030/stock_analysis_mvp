@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 /* eslint-disable @next/next/no-html-link-for-pages -- Full reload clears AdSense on excluded routes. */
 import { notFound } from "next/navigation";
+import Script from "next/script";
 import { ArticleByline, ArticleTrustPanel } from "../../ArticleTrustPanel";
 import { EditorialHeader } from "../../EditorialHeader";
 import { buildToolUrl } from "../../deploymentConfig";
@@ -62,6 +63,7 @@ export default async function CaseStudyPage({ params }: CaseStudyPageProps) {
   const jsonLd = buildArticleJsonLd({ ...study, path: caseStudyPath(study.slug) });
   const relatedArticles = getRelatedArticles("case-study", study.slug);
   const filer = quarterlyFilers.get(study.slug);
+  const isAlphabet = filer?.ticker === "GOOGL";
 
   return (
     <main className="min-h-screen bg-slate-50">
@@ -106,16 +108,18 @@ export default async function CaseStudyPage({ params }: CaseStudyPageProps) {
         </div>
 
         <ArticleTrustPanel article={study} />
+        {isAlphabet && <Script src="/alphabet-filing-clicks.js" strategy="afterInteractive" />}
         {filer && (
           <aside className="mt-6 border-l-2 border-slate-300 pl-4 text-sm leading-6 text-slate-700">
             <a
               className="font-medium text-blue-700 underline underline-offset-4"
               href={buildToolUrl({ ticker: filer.ticker, form: "10-Q" })}
+              data-filing-link={isAlphabet ? "latest_10q" : undefined}
             >
               {filer.name} 최신 10-Q 조회
             </a>
             <p className="mt-2">
-              {filer.ticker === "GOOGL"
+              {isAlphabet
                 ? "분석 도구는 최신 10-Q를 조회합니다. 이 글의 2026년 2분기 수치를 검증하려면 위 1차 출처의 8-K 첨부자료와 10-Q를 확인하세요."
                 : "최신 10-Q는 이 글에서 분석한 기간과 다를 수 있습니다. 당시 수치는 위 1차 출처의 공시 원문에서 확인하세요."}
             </p>
