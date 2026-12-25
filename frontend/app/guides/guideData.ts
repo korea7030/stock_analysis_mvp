@@ -1,5 +1,26 @@
 import { editorialAuthor } from "../editorialData";
 import type { EditorialArticleData } from "../editorialData";
+import { caseStudies } from "../case-studies/caseStudyData";
+
+function filingSource(slug: string, filename: string, label: string) {
+  const source = caseStudies.find((study) => study.slug === slug)?.sources.find(
+    (item) => item.url.endsWith("/" + filename),
+  );
+  if (!source) throw new Error(`Missing filing source: ${slug}/${filename}`);
+  return { ...source, label };
+}
+
+const palantirSlug = "pltr-2026-q2-filing-date-vs-report-period";
+const alphabetSlug = "googl-2026-q2-8k-cash-flow-comparison";
+const palantirSources = [
+  filingSource(palantirSlug, "0001321655-26-000039-index.html", "Palantir 8-K: Filing Date는 2026년 8월 3일, Period of Report는 실적 발표일입니다."),
+  filingSource(palantirSlug, "a2026q2ex991pressrelease.htm", "Palantir 첨부자료 99.1: 첫 문장에서 2026년 6월 30일 종료 분기를 확인하세요."),
+  filingSource(palantirSlug, "0001321655-26-000041-index.html", "Palantir 10-Q: Filing Date는 8월 4일, Accepted는 8월 3일 18:06:38, Period of Report는 6월 30일입니다."),
+];
+const alphabetSources = [
+  filingSource(alphabetSlug, "googexhibit991q22026.htm", "Alphabet 8-K 첨부자료 99.1: 현금흐름표의 Net cash provided by operating activities 행에서 2026년 분기 39,069와 반기 84,859를 비교하세요(백만 달러)."),
+  filingSource(alphabetSlug, "goog-20260630.htm", "Alphabet 10-Q: 현금흐름표의 같은 행에서 Six Months Ended June 30, 2026 열의 84,859를 확인하세요(백만 달러)."),
+];
 
 export type GuideArticle = EditorialArticleData & {
   slug: string;
@@ -10,7 +31,7 @@ export type GuideArticle = EditorialArticleData & {
   sections: {
     title: string;
     body: string[];
-    caseStudy?: { slug: string; label: string };
+    caseStudy?: { slug: string; label: string; sources?: EditorialArticleData["sources"] };
   }[];
 };
 
@@ -21,7 +42,7 @@ export const guideArticles = [
     description:
       "미국 상장사의 연간·분기·수시 공시와 실적 보도자료가 담당하는 역할, 제출 시점, 숫자가 다르게 보이는 이유를 한 흐름으로 설명합니다.",
     publishedAt: "2026-08-07",
-    updatedAt: "2026-12-04",
+    updatedAt: "2026-12-25",
     readingTime: "10 min read",
     author: editorialAuthor,
     sources: [
@@ -40,6 +61,8 @@ export const guideArticles = [
         url: "https://www.sec.gov/files/form10-q.pdf",
         documentType: "Official form instructions",
       },
+      ...palantirSources,
+      ...alphabetSources,
     ],
     evidence: {
       title: "문서 역할 비교표",
@@ -81,7 +104,8 @@ export const guideArticles = [
       {
         title: "Palantir 사례: 제출일과 분기말은 다릅니다",
         caseStudy: {
-          slug: "pltr-2026-q2-filing-date-vs-report-period",
+          slug: palantirSlug,
+          sources: palantirSources,
           label: "Palantir 사례에서 제출일과 보고기간 대조하기",
         },
         body: [
@@ -92,7 +116,8 @@ export const guideArticles = [
       {
         title: "숫자가 다르면 기간, 단위, 기준, 부호를 확인합니다",
         caseStudy: {
-          slug: "googl-2026-q2-8k-cash-flow-comparison",
+          slug: alphabetSlug,
+          sources: alphabetSources,
           label: "Alphabet 사례에서 분기·반기 현금흐름 대조하기",
         },
         body: [

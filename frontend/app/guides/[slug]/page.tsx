@@ -94,6 +94,20 @@ export default async function GuidePage({ params }: GuidePageProps) {
                 {section.body.map((paragraph) => (
                   <p key={paragraph}>{paragraph}</p>
                 ))}
+                {section.caseStudy?.sources?.length ? (
+                  <div className="border-l-2 border-slate-300 pl-4">
+                    <h3 className="font-semibold text-slate-900">SEC 원문에서 확인하기</h3>
+                    <ul className="mt-2 list-disc space-y-2 pl-5">
+                      {section.caseStudy.sources.map((source) => (
+                        <li key={source.url}>
+                          <a className="text-blue-700 underline underline-offset-4" href={source.url}>
+                            {source.label}
+                          </a>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                ) : null}
                 {section.caseStudy && (
                   <p>
                     <a className="font-medium text-blue-700 underline" href={caseStudyPath(section.caseStudy.slug)}>
