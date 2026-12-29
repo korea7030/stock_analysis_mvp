@@ -573,6 +573,10 @@ def _is_missing_text(value: Any) -> bool:
     return False
 
 
+class EarningsCollectionError(RuntimeError):
+    """The source did not provide a complete earnings calendar."""
+
+
 def nasdaq_get_earnings_for_date(
     report_date: date,
     *,
@@ -594,14 +598,19 @@ def nasdaq_get_earnings_for_date(
         if r.status_code != 200:
             raise HttpStatusError(r.status_code, f"HTTP {r.status_code}")
         payload = r.json()
-        rows = ((payload.get("data") or {}).get("rows")) or []
-        if not isinstance(rows, list):
+        data = payload.get("data")
+        if not isinstance(data, dict) or "rows" not in data:
+            raise EarningsCollectionError("Missing Nasdaq earnings rows")
+        rows = data["rows"]
+        if rows is None and str(data.get("totalRecords")) == "0":
             return []
+        if not isinstance(rows, list) or (not rows and str(data.get("totalRecords", 0)) != "0"):
+            raise EarningsCollectionError("Invalid Nasdaq earnings rows")
 
         out: list[dict[str, Any]] = []
         for row in rows:
             if not isinstance(row, dict):
-                continue
+                raise EarningsCollectionError("Invalid Nasdaq earnings row")
             ticker_raw = row.get("symbol")
             ticker = str(ticker_raw).strip().upper() if ticker_raw else None
             company_raw = row.get("name")
@@ -654,6 +663,7 @@ def nasdaq_get_weekly_earnings(
     *,
     limit: int | None = None,
     include_links: bool = True,
+    require_complete: bool = False,
 ) -> list[dict[str, Any]]:
     if anchor_date is None:
         anchor_date = get_logical_today()
@@ -691,6 +701,8 @@ def nasdaq_get_weekly_earnings(
             try:
                 earnings.extend(future.result())
             except Exception as e:
+                if require_complete:
+                    raise EarningsCollectionError(f"Nasdaq earnings unavailable for {d.isoformat()}") from e
                 print(f"[nasdaq_fetch] date={d.isoformat()} failed error={type(e).__name__}: {e}")
 
     if limit is not None and limit > 0:
@@ -742,7 +754,11 @@ def _select_calendar_earnings(
     return selected[:limit]
 
 
-def get_weekly_earnings(*, limit: int | None = None, include_links: bool = True) -> list[dict[str, Any]]:
+def get_weekly_earnings(
+    *, limit: int | None = None, include_links: bool = True, require_complete: bool = False
+) -> list[dict[str, Any]]:
+    if require_complete:
+        return nasdaq_get_weekly_earnings(limit=limit, include_links=include_links, require_complete=True)
     nasdaq_list: list[dict[str, Any]] = []
     try:
         nasdaq_list = nasdaq_get_weekly_earnings(limit=limit, include_links=include_links)
@@ -791,6 +807,108 @@ def get_weekly_earnings(*, limit: int | None = None, include_links: bool = True)
     return merged
 
 
+_ACTUAL_REPORTS = {
+    "Unemployment Claims": "https://www.dol.gov/ui/data.pdf",
+    "Crude Oil Inventories": "https://www.eia.gov/petroleum/supply/weekly/pdf/table1.pdf",
+}
+
+
+def collect_official_actual(event: str, start: datetime) -> dict[str, str] | None:
+    """Match an aware scheduled release to its US reporting week, never a forecast."""
+    import io
+    import re
+    from zoneinfo import ZoneInfo
+
+    import pdfplumber
+
+    if event not in _ACTUAL_REPORTS or start.utcoffset() is None or start > datetime.now(timezone.utc):
+        return None
+    eastern = start.astimezone(ZoneInfo("America/New_York"))
+    release = eastern.date()
+    claims = event == "Unemployment Claims"
+    # Claims cover the preceding Saturday; petroleum stocks the preceding Friday.
+    period = release - timedelta(days=(release.weekday() - (5 if claims else 4)) % 7)
+    url = _ACTUAL_REPORTS[event]
+    response = requests.get(url, timeout=(3, 5))
+    response.raise_for_status()
+    with pdfplumber.open(io.BytesIO(response.content)) as pdf:
+        text = " ".join((pdf.pages[0].extract_text() or "").split())
+
+    if claims:
+        stamp = re.search(r"\(Eastern\) \w+, (\w+ \d{1,2}, \d{4})", text)
+        if not stamp or datetime.strptime(stamp[1], "%B %d, %Y").date() != release:
+            return None
+        week = f"{period:%B} {period.day}"
+        match = re.search(
+            rf"week ending {week}, the advance figure for seasonally adjusted initial claims was ([\d,]+)\b",
+            text, re.I,
+        )
+        if not match:
+            return None
+        actual = f"{int(match[1].replace(',', '')) / 1000:g}K"
+    else:
+        if f"U.S. Petroleum Balance Sheet, Week Ending {period:%m/%d/%Y}" not in text:
+            return None
+        match = re.search(
+            r"Commercial \(Excluding SPR\)\d*\.*\s+[\d,]+\.\d+\s+[\d,]+\.\d+\s+(-?\d+\.\d+)\s", text
+        )
+        if not match:
+            return None
+        actual = match[1] + "M"
+    return {"actual": actual, "actual_source_url": url, "actual_period_end": period.isoformat()}
+
+
+def forexfactory_get_weekly_economic_calendar(
+    anchor_date: date | None = None, *, timeout_s: float = 5
+) -> list[dict[str, Any]]:
+    """Read the current week's USD schedule, not a source of published actuals."""
+    from zoneinfo import ZoneInfo
+
+    today = anchor_date or get_logical_today()
+    monday = today - timedelta(days=today.weekday())
+    korea = ZoneInfo("Asia/Seoul")
+    eastern = ZoneInfo("America/New_York")
+    response = requests.get(
+        "https://nfs.faireconomy.media/ff_calendar_thisweek.json", timeout=timeout_s
+    )
+    response.raise_for_status()
+    rows = response.json()
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("Missing Forex Factory weekly calendar")
+
+    events = []
+    for row in rows:
+        if not isinstance(row, dict) or not row.get("country"):
+            raise ValueError("Invalid Forex Factory calendar row")
+        if row["country"] != "USD":
+            continue
+        title = str(row.get("title") or "").strip()
+        start = datetime.fromisoformat(str(row.get("date") or "").replace("Z", "+00:00"))
+        if not title or start.utcoffset() is None:
+            raise ValueError("Missing Forex Factory event name or timezone")
+        local = start.astimezone(korea)
+        if not monday <= local.date() < monday + timedelta(days=7):
+            continue
+        importance = str(row.get("impact") or "").strip().lower()
+        events.append({
+            "source": "forexfactory",
+            "source_date": start.astimezone(eastern).date().isoformat(),
+            "event": title,
+            "country": "US",
+            "start": local.isoformat(),
+            "event_date": local.date().isoformat(),
+            "release_time": local.strftime("%H:%M"),
+            "importance": importance if importance in {"high", "medium", "low"} else infer_economic_importance(title),
+            "consensus": None if _is_missing_text(row.get("forecast")) else str(row["forecast"]).strip(),
+            "previous": None if _is_missing_text(row.get("previous")) else str(row["previous"]).strip(),
+            "actual": None,
+            "status": "upcoming" if local > datetime.now(korea) else "unknown",
+        })
+    if not events:
+        raise ValueError("No matching USD events for the requested week")
+    return events
+
+
 def nasdaq_get_economic_calendar_for_date(
     report_date: date,
     timeout_s: int = 5,
@@ -808,17 +926,20 @@ def nasdaq_get_economic_calendar_for_date(
         if r.status_code != 200:
             raise HttpStatusError(r.status_code, f"HTTP {r.status_code}")
         payload = r.json()
-        rows = ((payload.get("data") or {}).get("rows")) or []
-        if not isinstance(rows, list):
+        data = payload.get("data")
+        if not isinstance(data, dict) or "rows" not in data:
+            raise ValueError("Missing Nasdaq economic rows")
+        rows = data["rows"]
+        if rows is None and str(data.get("totalRecords")) == "0":
             return []
+        if not isinstance(rows, list) or (not rows and str(data.get("totalRecords", 0)) != "0"):
+            raise ValueError("Invalid Nasdaq economic rows")
 
         out: list[dict[str, Any]] = []
         for row in rows:
-            if not isinstance(row, dict):
-                continue
-            event_name = row.get("eventName")
-            if not event_name:
-                continue
+            if not isinstance(row, dict) or not str(row.get("eventName") or "").strip():
+                raise ValueError("Invalid Nasdaq economic event")
+            event_name = row["eventName"]
 
             country = str(row.get("country") or "").strip()
             # Filter for US indicators only
@@ -848,6 +969,14 @@ def nasdaq_get_economic_calendar_for_date(
 
 
 def nasdaq_get_weekly_economic_calendar(anchor_date: date | None = None, *, limit: int | None = None) -> list[dict[str, Any]]:
+    events, _ = nasdaq_collect_weekly_economic_calendar(anchor_date, limit=limit)
+    return events
+
+
+def nasdaq_collect_weekly_economic_calendar(
+    anchor_date: date | None = None, *, limit: int | None = None
+) -> tuple[list[dict[str, Any]], list[date]]:
+    """Return available events and failed source dates before KST conversion."""
     if anchor_date is None:
         anchor_date = get_logical_today()
 
@@ -855,6 +984,7 @@ def nasdaq_get_weekly_economic_calendar(anchor_date: date | None = None, *, limi
     days = [week_start + timedelta(days=i) for i in range(5)]
 
     econ_events: list[dict[str, Any]] = []
+    failed_dates: list[date] = []
     fetch_days = days
     if limit is not None and limit > 0:
         fetch_days = sorted(days, key=lambda d: (abs((d - anchor_date).days), d))
@@ -870,11 +1000,12 @@ def nasdaq_get_weekly_economic_calendar(anchor_date: date | None = None, *, limi
             try:
                 econ_events.extend(future.result())
             except Exception as e:
+                failed_dates.append(d)
                 print(f"[nasdaq_econ_fetch] date={d.isoformat()} failed error={type(e).__name__}: {e}")
 
     if limit is not None and limit > 0:
-        return _select_economic_events(econ_events, limit=limit, anchor_date=anchor_date)
-    return econ_events
+        econ_events = _select_economic_events(econ_events, limit=limit, anchor_date=anchor_date)
+    return econ_events, sorted(failed_dates)
 
 
 def _select_economic_events(

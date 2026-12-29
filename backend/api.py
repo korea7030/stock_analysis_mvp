@@ -11,13 +11,13 @@ from pathlib import Path
 from typing import Any, Optional
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, Query, Request
+from fastapi import BackgroundTasks, FastAPI, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
 
 from backend.analyzer import run_analysis
-from backend.clients import get_logical_today, get_sec_downloader, sec_get_filing_metadatas
+from backend.clients import EarningsCollectionError, get_logical_today, get_sec_downloader, sec_get_filing_metadatas
 from backend.cache import TTLCache
 from backend.rate_limiter import SlidingWindowRateLimiter
 from backend.models import (
@@ -61,6 +61,8 @@ _earnings_cache: TTLCache[list[dict[str, Any]]] = TTLCache()
 _earnings_last_success: list[dict[str, Any]] | None = None
 _calendar_cache: TTLCache[list[dict[str, Any]]] = TTLCache()
 _calendar_locks = tuple(threading.Lock() for _ in range(64))
+_ff_lock = threading.Lock()
+_ff_cache: TTLCache[list[dict[str, Any]]] = TTLCache()
 _analyze_cache: TTLCache[dict[str, Any]] = TTLCache()
 _rate_limiter = SlidingWindowRateLimiter()
 
@@ -93,6 +95,7 @@ app.add_middleware(
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Economic-Failed-Dates"],
 )
 
 
@@ -543,6 +546,57 @@ def earnings(request: Request):
         return payload
 
 
+_actual_cache: TTLCache[dict[str, str]] = TTLCache(max_entries=128)
+_actual_locks = (threading.Lock(), threading.Lock())
+
+
+def _refresh_actual(key: str, event: str, start: datetime) -> None:
+    from backend.clients import collect_official_actual
+
+    lock = _actual_locks[int(event == "Unemployment Claims")]
+    if not lock.acquire(blocking=False):
+        return
+    try:
+        if _actual_cache.get(key) is not None:
+            return
+        saved = load_response_cache(cache_key=key)
+        if isinstance(saved, dict) and saved.get("actual"):
+            _actual_cache.set(key, saved, 86400)
+            return
+        _actual_cache.set(key, {}, 300)
+        result = collect_official_actual(event, start)
+        if result:
+            _actual_cache.set(key, result, 7 * 86400)
+            save_response_cache(cache_key=key, payload=result, ttl_s=7 * 86400)
+    except Exception as exc:
+        print(f"[calendar] actual collection failed: {event} {type(exc).__name__}")
+    finally:
+        lock.release()
+
+
+def _with_official_actuals(items: list[dict[str, Any]], tasks: BackgroundTasks | None) -> list[dict[str, Any]]:
+    if tasks is None:
+        return items
+    output = []
+    for item in items:
+        event = item.get("event")
+        if (item.get("source") == "forexfactory" and not item.get("actual")
+                and event in ("Unemployment Claims", "Crude Oil Inventories")):
+            try:
+                start = datetime.fromisoformat(str(item.get("start") or ""))
+            except ValueError:
+                start = None
+            if start and start.utcoffset() is not None and start <= datetime.now(start.tzinfo):
+                key = f"official:v1:{event}:{start.isoformat()}"
+                stored = _actual_cache.get(key)
+                if stored is None:
+                    tasks.add_task(_refresh_actual, key, event, start)
+                elif stored.get("actual"):
+                    item = {**item, **stored, "status": "reported"}
+        output.append(item)
+    return output
+
+
 @app.get("/calendar", response_model=list[dict[str, Any]])
 def calendar(
     request: Request,
@@ -552,6 +606,7 @@ def calendar(
     country: Optional[str] = Query(None),
     importance: Optional[str] = Query(None),
     ticker: Optional[str] = Query(None),
+    background_tasks: BackgroundTasks = None,
 ):
     rate_limit_response = _check_rate_limit(
         request,
@@ -564,36 +619,60 @@ def calendar(
         return rate_limit_response
 
     cache_key = f"calendar:v5:w{weeks}:k={kind or ''}:s={status or ''}:c={country or ''}:i={importance or ''}:t={ticker or ''}"
+    cache_lock = _calendar_locks[hash(cache_key) % len(_calendar_locks)]
+    today = get_logical_today()
+    week = today - timedelta(days=today.weekday())
+    cache_key = f"calendar:v8:{week.isoformat()}:{cache_key}"
+
+    def present(rows):
+        enriched = _with_official_actuals(rows, background_tasks)
+        statuses = _parse_csv_values(status)
+        if statuses:
+            enriched = [row for row in enriched if str(row.get("status") or "").lower() in statuses]
+            cfg = _load_calendar_filter_config()
+            total = int(cfg.get("desired_total", 23) or 23)
+            if total > 0:
+                return _cap_calendar_items(
+                    enriched, desired_total=total, earnings_cap=int(cfg.get("earnings", 6) or 6)
+                )
+        return enriched
+
     cached_payload = _calendar_cache.get(cache_key)
     if cached_payload is not None:
-        return cached_payload
+        return present(cached_payload)
     persistent_payload = load_response_cache(cache_key=cache_key)
     if isinstance(persistent_payload, list):
         _calendar_cache.set(cache_key, persistent_payload, EARNINGS_CACHE_TTL_S)
-        return persistent_payload
+        return present(persistent_payload)
 
-    cache_lock = _calendar_locks[hash(cache_key) % len(_calendar_locks)]
     with cache_lock:
         cached_payload = _calendar_cache.get(cache_key)
         if cached_payload is not None:
-            return cached_payload
+            return present(cached_payload)
         persistent_payload = load_response_cache(cache_key=cache_key)
         if isinstance(persistent_payload, list):
             _calendar_cache.set(cache_key, persistent_payload, EARNINGS_CACHE_TTL_S)
-            return persistent_payload
-        return _fetch_calendar_payload(
-            cache_key=cache_key,
-            weeks=weeks,
-            kind=kind,
-            status=status,
-            country=country,
-            importance=importance,
-            ticker=ticker,
-        )
+            return present(persistent_payload)
+        try:
+            result = _fetch_calendar_payload(
+                cache_key=cache_key, weeks=weeks, kind=kind, status=status,
+                country=country, importance=importance, ticker=ticker,
+                present=present,
+            )
+            return result if isinstance(result, JSONResponse) else present(result)
+        except EarningsCollectionError as exc:
+            print(f"[calendar] earnings unavailable: {exc}")
+            snapshot = _calendar_cache.get("last:" + cache_key)
+            if snapshot is None:
+                snapshot = load_response_cache(cache_key="last:" + cache_key)
+            if isinstance(snapshot, list):
+                return present(snapshot)
+            return _error_response(503, "earnings_unavailable", "실적 일정을 수집하지 못했습니다.")
 
 
 def _fetch_calendar_payload(
     *,
+    present,
     cache_key: str,
     weeks: int,
     kind: Optional[str],
@@ -601,7 +680,7 @@ def _fetch_calendar_payload(
     country: Optional[str],
     importance: Optional[str],
     ticker: Optional[str],
-) -> list[dict[str, Any]]:
+) -> list[dict[str, Any]] | JSONResponse:
     today = get_logical_today()
     start_date = today - timedelta(days=today.weekday())
     end_date = start_date + timedelta(days=7 * weeks - 1)
@@ -614,7 +693,13 @@ def _fetch_calendar_payload(
     economic_limit = None
     if desired_total > 0 and kind is None and status is None and country is None and importance is None and ticker is None:
         economic_limit = max(0, desired_total - earnings_cap)
-    if fast_earnings_limit is not None and economic_limit is not None:
+    if _parse_csv_values(kind) == {"earnings"}:
+        earnings_items = _fetch_earnings_items(limit=fast_earnings_limit)
+        economic_items = []
+    elif _parse_csv_values(kind) == {"economic"}:
+        earnings_items = []
+        economic_items = _load_economic_items_from_cron(limit=economic_limit)
+    elif fast_earnings_limit is not None and economic_limit is not None:
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
             earnings_future = executor.submit(_fetch_earnings_items, fast_earnings_limit)
             economic_future = executor.submit(_load_economic_items_from_cron, economic_limit)
@@ -623,6 +708,10 @@ def _fetch_calendar_payload(
     else:
         earnings_items = _fetch_earnings_items(limit=fast_earnings_limit)
         economic_items = _load_economic_items_from_cron(limit=economic_limit)
+    # Static snapshots are lists; a live collection also carries failed source dates.
+    failed_dates = []
+    if isinstance(economic_items, tuple):
+        economic_items, failed_dates = economic_items
     merged = earnings_items + economic_items
 
     filtered = _filter_calendar_items(
@@ -630,16 +719,28 @@ def _fetch_calendar_payload(
         start_date=start_date,
         end_date=end_date,
         kind=kind,
-        status=status,
+        status=None,  # Apply status after merging published actuals.
         country=country,
         importance=importance,
         ticker=ticker,
     )
     filtered.sort(key=_calendar_sort_key)
 
-    if desired_total > 0:
+    if desired_total > 0 and not _parse_csv_values(status):
         filtered = _cap_calendar_items(filtered, desired_total=desired_total, earnings_cap=earnings_cap)
 
+    if get_logical_today() != today:
+        raise EarningsCollectionError("Calendar date changed during collection")
+    if failed_dates:
+        return JSONResponse(
+            content=present(filtered),
+            headers={
+                "X-Economic-Failed-Dates": ",".join(day.isoformat() for day in failed_dates),
+                "Cache-Control": "no-store",
+            },
+        )
+    _calendar_cache.set("last:" + cache_key, filtered, 7 * 86400)
+    save_response_cache(cache_key="last:" + cache_key, payload=filtered, ttl_s=7 * 86400)
     _calendar_cache.set(cache_key, filtered, EARNINGS_CACHE_TTL_S)
     save_response_cache(cache_key=cache_key, payload=filtered, ttl_s=EARNINGS_CACHE_TTL_S)
     return filtered
@@ -1052,41 +1153,79 @@ def _fetch_earnings_items(limit: int | None = None) -> list[dict[str, Any]]:
     1) cron 산출물(JSON) earnings
     2) 기존 marketbeat fallback
     """
-    global _earnings_last_success
-
     cron_payload = _load_json_from_env_path("CRON_EARNINGS_CALENDAR_PATH", "backend/data/earnings_calendar.json")
+    today = get_logical_today()
+    monday = today - timedelta(days=today.weekday())
+    sunday = monday + timedelta(days=6)
+
+    def current_week(rows):
+        return [item for item in _normalize_earnings_items(rows)
+                if monday.isoformat() <= str(item.get("event_date") or "")[:10] <= sunday.isoformat()]
+
     if isinstance(cron_payload, list) and cron_payload:
-        return _normalize_earnings_items(cron_payload)
+        direct = current_week(cron_payload)
+        if direct:
+            return direct
 
     combined_payload = _load_json_from_env_path("CRON_CALENDAR_COMBINED_PATH", "backend/data/calendar_combined.json")
     if isinstance(combined_payload, dict):
         maybe_earnings = combined_payload.get("earnings")
         if isinstance(maybe_earnings, list) and maybe_earnings:
-            return _normalize_earnings_items(maybe_earnings)
+            combined = current_week(maybe_earnings)
+            if combined:
+                return combined
 
     allow_live_fallback = os.getenv("CALENDAR_ALLOW_LIVE_EARNINGS_FALLBACK", "true").strip().lower() in {"1", "true", "yes", "on"}
     if not allow_live_fallback:
-        if _earnings_last_success:
-            print("[calendar] using last_success earnings snapshot (live fallback disabled)")
-            return _normalize_earnings_items(_earnings_last_success)
-        print("[calendar] skip live earnings fallback (CALENDAR_ALLOW_LIVE_EARNINGS_FALLBACK=false)")
-        return []
+        raise EarningsCollectionError("No earnings snapshot and live fallback disabled")
 
     try:
         from backend.clients import get_weekly_earnings
-        payload = get_weekly_earnings(limit=limit, include_links=limit is None) if get_weekly_earnings else []
+        payload = get_weekly_earnings(limit=limit, include_links=limit is None, require_complete=True)
     except Exception as e:
-        print(f"[calendar] earnings_fetch_failed error={type(e).__name__}: {e}")
-        payload = _earnings_last_success or []
-
-    payload = payload or []
-    if payload:
-        _earnings_last_success = payload
+        raise EarningsCollectionError("Live earnings collection failed") from e
 
     return _normalize_earnings_items(payload)
 
 
-def _load_economic_items_from_cron(limit: int | None = None) -> list[dict[str, Any]]:
+def _forexfactory_fallback(failed_dates: list[date]) -> list[dict[str, Any]]:
+    from backend.clients import forexfactory_get_weekly_economic_calendar
+
+    # Rate limits apply to the feed, not to individual calendar filters.
+    anchor = failed_dates[0]
+    week_key = (anchor - timedelta(days=anchor.weekday())).isoformat()
+    with _ff_lock:
+        events = _ff_cache.get(week_key)
+        if events is None and _ff_cache.get("cooldown") is None:
+            try:
+                events = forexfactory_get_weekly_economic_calendar(anchor)
+                _ff_cache.set(week_key, events, 3600)
+            except Exception as exc:
+                response = getattr(exc, "response", None)
+                delay = 60
+                if getattr(response, "status_code", None) == 429:
+                    delay = 3600
+                    retry = response.headers.get("Retry-After", "").strip()
+                    if retry.isdigit() and len(retry) <= 8:
+                        delay = max(delay, int(retry))
+                    elif retry:
+                        from email.utils import parsedate_to_datetime
+
+                        try:
+                            until = parsedate_to_datetime(retry)
+                            delay = max(delay, int(until.timestamp() - datetime.now().timestamp()) + 1)
+                        except (ValueError, TypeError, OverflowError):
+                            pass
+                _ff_cache.set("cooldown", [], delay)
+                print(f"[calendar] Forex Factory unavailable: {type(exc).__name__}, cooldown={delay}s")
+                return []
+    missing = {day.isoformat() for day in failed_dates}
+    return [item for item in events or [] if item["source_date"] in missing]
+
+
+def _load_economic_items_from_cron(
+    limit: int | None = None,
+) -> list[dict[str, Any]] | tuple[list[dict[str, Any]], list[date]]:
     direct_payload = _load_json_from_env_path("CRON_ECONOMIC_CALENDAR_PATH", "backend/data/economic_calendar.json")
     if isinstance(direct_payload, list) and direct_payload:
         return _normalize_economic_items(direct_payload)
@@ -1105,12 +1244,18 @@ def _load_economic_items_from_cron(limit: int | None = None) -> list[dict[str, A
 
     print("[calendar] economic cron files not found, starting live economic fallback")
     try:
-        from backend.clients import nasdaq_get_weekly_economic_calendar
-        live_econ = nasdaq_get_weekly_economic_calendar(limit=limit)
-        return _normalize_economic_items(live_econ)
+        from backend.clients import nasdaq_collect_weekly_economic_calendar
+        live_econ, failed_dates = nasdaq_collect_weekly_economic_calendar(limit=limit)
     except Exception as e:
         print(f"[calendar] live economic fallback failed: {e}")
-        return []
+        today = get_logical_today()
+        monday = today - timedelta(days=today.weekday())
+        live_econ, failed_dates = [], [monday + timedelta(days=i) for i in range(5)]
+
+    # A secondary schedule cannot prove full coverage or supply Nasdaq actuals.
+    if failed_dates:
+        live_econ = live_econ + _forexfactory_fallback(failed_dates)
+    return _normalize_economic_items(live_econ), failed_dates
 
 
 def _load_json_from_env_path(env_key: str, default_rel_path: str) -> Any:

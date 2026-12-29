@@ -145,13 +145,55 @@ function Pager(props: {
   );
 }
 
+function ForexFactorySchedule({ item }: { item: CalendarItem & {
+  start?: string | null;
+  actual_source_url?: string | null;
+  actual_period_end?: string | null;
+} }) {
+  const [now, setNow] = useState(() => Date.now());
+  const release = item.start && /(?:Z|[+-]\d{2}:\d{2})$/.test(item.start)
+    ? Date.parse(item.start) : NaN;
+  const pending = !item.actual && release > now;
+
+  useEffect(() => {
+    if (!pending) return;
+    const timer = window.setTimeout(() => setNow(Date.now()), Math.min(release - now, 86400000));
+    return () => window.clearTimeout(timer);
+  }, [pending, release, now]);
+
+  const status = item.actual ? "실제값 확인" : pending ? "발표 예정" : "실제값 미확인";
+  const source = item.event === "Unemployment Claims" && item.actual_source_url === "https://www.dol.gov/ui/data.pdf"
+    ? "미국 노동부"
+    : item.event === "Crude Oil Inventories" && item.actual_source_url === "https://www.eia.gov/petroleum/supply/weekly/pdf/table1.pdf"
+      ? "미국 에너지정보청(EIA)" : null;
+  const end = item.actual_period_end;
+  const validEnd = end && /^\d{4}-\d{2}-\d{2}$/.test(end) && Number.isFinite(Date.parse(end))
+    && new Date(end).toISOString().slice(0, 10) === end;
+  return (
+    <p className="mt-1 text-xs text-indigo-800">
+      일정 출처: Forex Factory · {status}
+      {item.actual && source && validEnd && (
+        <span className="mt-1 block leading-5">
+          통계 대상 주 종료일: {end}<br />
+          실제값 출처: <a href={item.actual_source_url ?? undefined} target="_blank" rel="noopener noreferrer"
+            className="underline underline-offset-2">{source} 최신 보고서(PDF)</a>
+        </span>
+      )}
+    </p>
+  );
+}
+
 export default function SecFilingDashboard({
   publicationOrigin,
 }: SecFilingDashboardProps = {}) {
   const [ticker, setTicker] = useState("AAPL");
   const [form, setForm] = useState<FilingForm>("10-Q");
   const [data, setData] = useState<AnalyzeResponse | null>(null);
-  const [calendar, setCalendar] = useState<CalendarItem[] | null>(null);
+  const [earnings, setEarnings] = useState<CalendarItem[]>([]);
+  const [economic, setEconomic] = useState<CalendarItem[]>([]);
+  const [economicLoading, setEconomicLoading] = useState(true);
+  const [economicError, setEconomicError] = useState(false);
+  const [failedDates, setFailedDates] = useState("");
   const [earningsLoading, setEarningsLoading] = useState(false);
   const [earningsError, setEarningsError] = useState<string | null>(null);
   const [upcomingPage, setUpcomingPage] = useState(1);
@@ -331,23 +373,21 @@ export default function SecFilingDashboard({
       setEarningsLoading(true);
       setEarningsError(null);
       try {
-        const params = new URLSearchParams({ weeks: "1" });
-        if (economicImportance !== "all") {
-          params.set("importance", economicImportance);
-        }
+        const params = new URLSearchParams({ weeks: "1", kind: "earnings" });
         const er = await fetch(`${baseUrl}/calendar?${params.toString()}`);
         if (!er.ok) {
           throw new Error(`HTTP ${er.status}`);
         }
-        const payload = (await er.json()) as CalendarItem[];
+        const payload = await er.json();
+        if (!Array.isArray(payload)) throw new Error("Invalid earnings response");
         if (active) {
-          setCalendar(Array.isArray(payload) ? payload : []);
+          setEarnings(payload.filter((it) => (it?.kind || "earnings").toLowerCase() === "earnings"));
         }
       } catch (e) {
         if (active) {
           const message = e instanceof Error ? e.message : "Failed to load earnings";
           setEarningsError(message);
-          setCalendar([]);
+          setEarnings([]);
         }
       } finally {
         if (active) {
@@ -360,10 +400,38 @@ export default function SecFilingDashboard({
     return () => {
       active = false;
     };
-  }, [apiBaseUrl, economicImportance]);
+  }, [apiBaseUrl]);
 
-  const earnings = (calendar || []).filter((it) => (it.kind || "earnings").toLowerCase() === "earnings");
-  const economic = (calendar || []).filter((it) => (it.kind || "").toLowerCase() === "economic");
+  useEffect(() => {
+    const baseUrl = normalizeBaseUrl(apiBaseUrl);
+    if (!isValidBaseUrl(baseUrl)) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    async function loadEconomic() {
+      setEconomicLoading(true);
+      setEconomicError(false);
+      setFailedDates("");
+      setEconomic([]);
+      const params = new URLSearchParams({ weeks: "1", kind: "economic" });
+      if (economicImportance !== "all") params.set("importance", economicImportance);
+      try {
+        const response = await fetch(`${baseUrl}/calendar?${params}`, { signal });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const items = await response.json();
+        if (!Array.isArray(items)) throw new Error("Invalid economic response");
+        if (!signal.aborted) {
+          setEconomic(items.filter((it) => it?.kind?.toLowerCase() === "economic"));
+          setFailedDates(response.headers.get("X-Economic-Failed-Dates")?.split(",").join(", ") ?? "");
+        }
+      } catch {
+        if (!signal.aborted) setEconomicError(true);
+      } finally {
+        if (!signal.aborted) setEconomicLoading(false);
+      }
+    }
+    loadEconomic();
+    return () => controller.abort();
+  }, [apiBaseUrl, economicImportance]);
 
   const upcomingAll = earnings.filter((it) => (it.status || "").toLowerCase() !== "reported");
   const reportedAll = earnings.filter((it) => (it.status || "").toLowerCase() === "reported");
@@ -1294,8 +1362,9 @@ export default function SecFilingDashboard({
                   )}
 
 
-                  {economic.length > 0 && (
-                    <div>
+                </div>
+              )}
+              <div className="mt-5 space-y-2">
                       <div className="flex items-center justify-between gap-2 mb-2">
                         <div className="text-xs font-semibold text-indigo-600 uppercase tracking-wide">경제지표</div>
                         <div className="flex rounded-md border border-indigo-100 bg-white p-0.5">
@@ -1315,6 +1384,13 @@ export default function SecFilingDashboard({
                           ))}
                         </div>
                       </div>
+                      {economicLoading && <p className="text-sm text-slate-500">경제지표 조회 중...</p>}
+                      {economicError && <p role="alert" className="text-sm text-red-600">경제지표를 불러오지 못했습니다.</p>}
+                      {failedDates && (
+                        <p role="status" className="text-sm text-amber-800">
+                          Nasdaq 조회 실패일(미국 기준): {failedDates}. 해당 날짜의 한국시간 발표 일정이 누락될 수 있습니다.
+                        </p>
+                      )}
                       <div className="space-y-2">
                         {economicPageItems.map((it, idx) => (
                           <div key={`${it.event || "ev"}-${idx}`} className="border rounded-lg p-3 bg-indigo-50/40">
@@ -1325,7 +1401,9 @@ export default function SecFilingDashboard({
                             <div className="text-xs text-slate-500 mt-0.5">
                               {it.country || "US"} · {it.importance || "-"}
                               {it.release_time && ` · ${it.release_time}`}
+                              {it.release_time && it.source === "forexfactory" && " KST"}
                             </div>
+                            {it.source === "forexfactory" && <ForexFactorySchedule item={it} />}
                             <div className="text-xs mt-2 grid grid-cols-3 gap-1 bg-white/70 p-2 rounded border border-indigo-100/50">
                               <div className="text-slate-500">실제<br /><span className="font-semibold text-slate-800">{it.actual || "-"}</span></div>
                               <div className="text-slate-500">예측<br /><span className="font-semibold text-slate-800">{it.consensus || "-"}</span></div>
@@ -1335,13 +1413,10 @@ export default function SecFilingDashboard({
                         ))}
                       </div>
                       <Pager page={economicPage} totalItems={economic.length} pageSize={EARNINGS_PAGE_SIZE} onChange={setEconomicPage} />
-                    </div>
-                  )}
-                  {economic.length === 0 && (
+                  {!economicLoading && !economicError && !failedDates && economic.length === 0 && (
                     <p className="text-sm text-slate-500">표시할 경제지표가 없습니다.</p>
                   )}
                 </div>
-              )}
             </div>
           </div>
 

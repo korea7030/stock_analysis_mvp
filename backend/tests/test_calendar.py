@@ -1,9 +1,11 @@
 import concurrent.futures
 import threading
+from datetime import date
+from unittest.mock import Mock
 
 import pytest
 
-from backend import api
+from backend import api, clients
 from backend.cache import TTLCache
 
 
@@ -27,6 +29,61 @@ def calendar_api(monkeypatch):
     monkeypatch.setattr(api, "save_response_cache", lambda **_kwargs: None)
     monkeypatch.setattr(api, "_load_calendar_filter_config", lambda: {"earnings": 6, "desired_total": 23})
     monkeypatch.setattr(api, "_load_economic_items_from_cron", lambda limit=None: [])
+
+
+@pytest.fixture
+def live_calendar(calendar_api, monkeypatch):
+    monkeypatch.setattr(api, "get_logical_today", lambda: date(2026, 12, 30))
+    monkeypatch.setattr(api, "_load_json_from_env_path", lambda *args: None)
+    monkeypatch.setenv("CALENDAR_ALLOW_LIVE_EARNINGS_FALLBACK", "true")
+    provider = Mock(return_value=[])
+    monkeypatch.setattr(clients, "get_weekly_earnings", provider)
+    return provider
+
+
+def test_calendar_empty_success_is_cached(live_calendar):
+    assert _calendar_request() == []
+    assert _calendar_request() == []
+    assert live_calendar.call_count == 1
+    assert live_calendar.call_args.kwargs["require_complete"] is True
+
+
+def test_calendar_failure_is_not_cached_and_recovers(live_calendar, monkeypatch):
+    save = Mock()
+    monkeypatch.setattr(api, "save_response_cache", save)
+    live_calendar.side_effect = [TimeoutError(), [{"ticker": "ABC", "report_date": "2026-12-30"}]]
+    response = _calendar_request()
+    assert response.status_code == 503
+    assert b"earnings_unavailable" in response.body
+    save.assert_not_called()
+    assert _calendar_request()[0]["ticker"] == "ABC"
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_calendar_snapshot_is_scoped_to_week_and_filter(live_calendar, monkeypatch, restart):
+    snapshots = {}
+
+    def save(*, cache_key, payload, ttl_s):
+        if cache_key.startswith("last:"):
+            snapshots[cache_key] = payload
+
+    monkeypatch.setattr(api, "save_response_cache", save)
+    monkeypatch.setattr(api, "load_response_cache", lambda cache_key: snapshots.get(cache_key))
+    monkeypatch.setattr(api, "EARNINGS_CACHE_TTL_S", 0)
+    live_calendar.return_value = [{"ticker": "ABC", "report_date": "2026-12-30"}]
+    expected = _calendar_request(ticker="ABC")
+    assert expected[0]["ticker"] == "ABC"
+    if restart:
+        monkeypatch.setattr(api, "_calendar_cache", TTLCache())
+    else:
+        monkeypatch.setattr(api, "load_response_cache", lambda **kwargs: None)
+    monkeypatch.setattr(api, "save_response_cache", Mock())
+    live_calendar.side_effect = TimeoutError()
+    assert _calendar_request(ticker="ABC") == expected
+    assert _calendar_request(ticker="XYZ").status_code == 503
+    monkeypatch.setattr(api, "get_logical_today", lambda: date(2027, 1, 4))
+    assert _calendar_request(ticker="ABC").status_code == 503
+    api.save_response_cache.assert_not_called()
 
 
 def test_calendar_coalesces_concurrent_requests_for_same_key(calendar_api, monkeypatch):

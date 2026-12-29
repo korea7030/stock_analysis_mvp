@@ -5,6 +5,8 @@ from __future__ import annotations
 import threading
 from datetime import date
 
+import pytest
+
 import backend.clients as clients
 
 
@@ -41,6 +43,46 @@ def test_sec_company_filings_url_uses_cik_mapping(monkeypatch):
     url2 = clients.sec_company_filings_url(ticker="brk.b", form_type="8-K")
     assert url2 is not None
     assert "CIK=0001067983" in url2
+
+
+@pytest.mark.parametrize("data", [
+    {"rows": []},
+    {"rows": None, "totalRecords": 0},
+    {"rows": None, "totalRecords": "0"},
+])
+def test_confirmed_empty_earnings_calendar(monkeypatch, data):
+    monkeypatch.setattr(clients, "_limiter_acquire", lambda *args: None)
+    response = _FakeResponse(status_code=200, payload={"data": data})
+    monkeypatch.setattr(clients.requests, "get", lambda *args, **kwargs: response)
+    assert clients.nasdaq_get_earnings_for_date(date(2026, 3, 11)) == []
+
+
+@pytest.mark.parametrize("data", [
+    None, {}, {"rows": None}, {"rows": "invalid"}, {"rows": [None]},
+    {"rows": [], "totalRecords": 1},
+])
+def test_malformed_earnings_response_is_not_empty_success(monkeypatch, data):
+    monkeypatch.setattr(clients, "_limiter_acquire", lambda *args: None)
+    response = _FakeResponse(status_code=200, payload={"data": data})
+    monkeypatch.setattr(clients.requests, "get", lambda *args, **kwargs: response)
+    with pytest.raises(clients.EarningsCollectionError):
+        clients.nasdaq_get_earnings_for_date(date(2026, 3, 11))
+
+
+@pytest.mark.parametrize("failed_days", [{2}, set(range(5))])
+def test_strict_earnings_rejects_partial_and_total_failure(monkeypatch, failed_days):
+    def fetch(day, **kwargs):
+        if day.weekday() in failed_days:
+            raise TimeoutError("Nasdaq timeout")
+        return [{"ticker": "ABC", "report_date": day.isoformat()}]
+
+    monkeypatch.setattr(clients, "nasdaq_get_earnings_for_date", fetch)
+    monkeypatch.setattr(clients, "get_logical_today", lambda: date(2026, 3, 11))
+    with pytest.raises(clients.EarningsCollectionError) as caught:
+        clients.get_weekly_earnings(limit=6, include_links=False, require_complete=True)
+    assert isinstance(caught.value.__cause__, TimeoutError)
+    if len(failed_days) == 1:
+        assert "2026-03-11" in str(caught.value)
 
 
 def test_nasdaq_get_earnings_for_date_reported(monkeypatch):
