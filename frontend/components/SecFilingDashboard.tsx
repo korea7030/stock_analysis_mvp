@@ -192,7 +192,7 @@ export default function SecFilingDashboard({
   const [earnings, setEarnings] = useState<CalendarItem[]>([]);
   const [economic, setEconomic] = useState<CalendarItem[]>([]);
   const [economicLoading, setEconomicLoading] = useState(true);
-  const [economicError, setEconomicError] = useState(false);
+  const [economicError, setEconomicError] = useState<string | null>(null);
   const [failedDates, setFailedDates] = useState("");
   const [earningsLoading, setEarningsLoading] = useState(false);
   const [earningsError, setEarningsError] = useState<string | null>(null);
@@ -402,20 +402,25 @@ export default function SecFilingDashboard({
     };
   }, [apiBaseUrl]);
 
+  // Only the standalone tool serves the R2 Worker; the publication route uses Cloud Run.
+  const economicUrl = publicationOrigin ? "/api/calendar" : `${normalizeBaseUrl(apiBaseUrl)}/calendar`;
   useEffect(() => {
-    const baseUrl = normalizeBaseUrl(apiBaseUrl);
-    if (!isValidBaseUrl(baseUrl)) return;
+    if (!economicUrl.startsWith("/") && !isValidBaseUrl(economicUrl)) return;
     const controller = new AbortController();
     const { signal } = controller;
     async function loadEconomic() {
       setEconomicLoading(true);
-      setEconomicError(false);
+      setEconomicError(null);
       setFailedDates("");
       setEconomic([]);
       const params = new URLSearchParams({ weeks: "1", kind: "economic" });
       if (economicImportance !== "all") params.set("importance", economicImportance);
       try {
-        const response = await fetch(`${baseUrl}/calendar?${params}`, { signal });
+        const response = await fetch(`${economicUrl}?${params}`, { signal });
+        if (response.status === 503 && (await response.json()).code === "calendar_pending") {
+          if (!signal.aborted) setEconomicError("이번 주 경제지표 자료 준비 중입니다.");
+          return;
+        }
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const items = await response.json();
         if (!Array.isArray(items)) throw new Error("Invalid economic response");
@@ -424,14 +429,14 @@ export default function SecFilingDashboard({
           setFailedDates(response.headers.get("X-Economic-Failed-Dates")?.split(",").join(", ") ?? "");
         }
       } catch {
-        if (!signal.aborted) setEconomicError(true);
+        if (!signal.aborted) setEconomicError("경제지표를 불러오지 못했습니다.");
       } finally {
         if (!signal.aborted) setEconomicLoading(false);
       }
     }
     loadEconomic();
     return () => controller.abort();
-  }, [apiBaseUrl, economicImportance]);
+  }, [economicUrl, economicImportance]);
 
   const upcomingAll = earnings.filter((it) => (it.status || "").toLowerCase() !== "reported");
   const reportedAll = earnings.filter((it) => (it.status || "").toLowerCase() === "reported");
@@ -1385,7 +1390,7 @@ export default function SecFilingDashboard({
                         </div>
                       </div>
                       {economicLoading && <p className="text-sm text-slate-500">경제지표 조회 중...</p>}
-                      {economicError && <p role="alert" className="text-sm text-red-600">경제지표를 불러오지 못했습니다.</p>}
+                      {economicError && <p role="status" className="text-sm text-slate-600">{economicError}</p>}
                       {failedDates && (
                         <p role="status" className="text-sm text-amber-800">
                           Nasdaq 조회 실패일(미국 기준): {failedDates}. 해당 날짜의 한국시간 발표 일정이 누락될 수 있습니다.

@@ -1,8 +1,14 @@
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "stock-analysis-tool",
+  "main": "./calendar-worker.mjs",
   "compatibility_date": "2026-10-13",
+  "r2_buckets": [
+    { "binding": "CALENDAR_BUCKET", "bucket_name": "calendar-bucket" }
+  ],
   "assets": {
+    "binding": "ASSETS",
+    "run_worker_first": ["/api/calendar"],
     "directory": "./out",
     "not_found_handling": "404-page"
   },
