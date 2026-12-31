@@ -95,7 +95,7 @@ app.add_middleware(
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["X-Economic-Failed-Dates"],
+    expose_headers=["X-Economic-Failed-Dates", "X-Earnings-Failed-Dates"],
 )
 
 
@@ -610,6 +610,7 @@ def calendar(
     ticker: Optional[str] = Query(None),
     background_tasks: BackgroundTasks = None,
     weekly_feed: bool = False,
+    include_filings: bool = False,
 ):
     rate_limit_response = _check_rate_limit(
         request,
@@ -626,6 +627,8 @@ def calendar(
     today = get_logical_today()
     week = today - timedelta(days=today.weekday())
     cache_key = f"calendar:v8:{week.isoformat()}:{cache_key}"
+    if include_filings and (weeks != 1 or _parse_csv_values(kind) != {"earnings"}):
+        return _error_response(400, "invalid_query", "실적 관련 공시는 주간 실적 조회에서만 지원합니다.")
 
     if weekly_feed:
         if weeks != 1 or kind != "economic":
@@ -675,7 +678,7 @@ def calendar(
             result = _fetch_calendar_payload(
                 cache_key=cache_key, weeks=weeks, kind=kind, status=status,
                 country=country, importance=importance, ticker=ticker,
-                present=present,
+                present=present, include_filings=include_filings,
             )
             return result if isinstance(result, JSONResponse) else present(result)
         except EarningsCollectionError as exc:
@@ -684,6 +687,16 @@ def calendar(
             if snapshot is None:
                 snapshot = load_response_cache(cache_key="last:" + cache_key)
             if isinstance(snapshot, list):
+                if _parse_csv_values(kind) == {"earnings"}:
+                    return JSONResponse(
+                        content=present(snapshot),
+                        headers={
+                            "X-Earnings-Failed-Dates": ",".join(
+                                (week + timedelta(days=i)).isoformat() for i in range(5)
+                            ),
+                            "Cache-Control": "no-store",
+                        },
+                    )
                 return present(snapshot)
             return _error_response(503, "earnings_unavailable", "실적 일정을 수집하지 못했습니다.")
 
@@ -698,6 +711,7 @@ def _fetch_calendar_payload(
     country: Optional[str],
     importance: Optional[str],
     ticker: Optional[str],
+    include_filings: bool = False,
 ) -> list[dict[str, Any]] | JSONResponse:
     today = get_logical_today()
     start_date = today - timedelta(days=today.weekday())
@@ -711,8 +725,16 @@ def _fetch_calendar_payload(
     economic_limit = None
     if desired_total > 0 and kind is None and status is None and country is None and importance is None and ticker is None:
         economic_limit = max(0, desired_total - earnings_cap)
+    missing_earnings = []
     if _parse_csv_values(kind) == {"earnings"}:
-        earnings_items = _fetch_earnings_items(limit=fast_earnings_limit)
+        earnings_items, missing_earnings = _fetch_earnings_items(
+            limit=fast_earnings_limit, allow_partial=True, include_filings=include_filings
+        )
+        # Older dashboards interpret every non-reported row as an upcoming result.
+        if not include_filings:
+            earnings_items = [row for row in earnings_items if row.get("status") != "filed"]
+        if len(missing_earnings) == 5 and not earnings_items:
+            raise EarningsCollectionError("All five Nasdaq earnings dates unavailable")
         economic_items = []
     elif _parse_csv_values(kind) == {"economic"}:
         earnings_items = []
@@ -749,11 +771,15 @@ def _fetch_calendar_payload(
 
     if get_logical_today() != today:
         raise EarningsCollectionError("Calendar date changed during collection")
-    if failed_dates:
+    if missing_earnings or failed_dates:
+        visible = present(filtered)
+        if len(missing_earnings) == 5 and not visible:
+            raise EarningsCollectionError("No matching filings for unavailable earnings dates")
+        header = "X-Earnings-Failed-Dates" if missing_earnings else "X-Economic-Failed-Dates"
         return JSONResponse(
-            content=present(filtered),
+            content=visible,
             headers={
-                "X-Economic-Failed-Dates": ",".join(day.isoformat() for day in failed_dates),
+                header: ",".join(day.isoformat() for day in missing_earnings or failed_dates),
                 "Cache-Control": "no-store",
             },
         )
@@ -1165,12 +1191,10 @@ def _save_metrics_to_history(ticker: str, form: str, schema: dict[str, Any]) -> 
         print("[history] save failed:", e)
 
 
-def _fetch_earnings_items(limit: int | None = None) -> list[dict[str, Any]]:
-    """
-    우선순위:
-    1) cron 산출물(JSON) earnings
-    2) 기존 marketbeat fallback
-    """
+def _fetch_earnings_items(
+    limit: int | None = None, *, allow_partial: bool = False, include_filings: bool = False
+) -> list[dict[str, Any]] | tuple[list[dict[str, Any]], list[date]]:
+    """Prefer weekly snapshots. Only the earnings-only calendar accepts partial data."""
     cron_payload = _load_json_from_env_path("CRON_EARNINGS_CALENDAR_PATH", "backend/data/earnings_calendar.json")
     today = get_logical_today()
     monday = today - timedelta(days=today.weekday())
@@ -1183,7 +1207,7 @@ def _fetch_earnings_items(limit: int | None = None) -> list[dict[str, Any]]:
     if isinstance(cron_payload, list) and cron_payload:
         direct = current_week(cron_payload)
         if direct:
-            return direct
+            return (direct, []) if allow_partial else direct
 
     combined_payload = _load_json_from_env_path("CRON_CALENDAR_COMBINED_PATH", "backend/data/calendar_combined.json")
     if isinstance(combined_payload, dict):
@@ -1191,13 +1215,17 @@ def _fetch_earnings_items(limit: int | None = None) -> list[dict[str, Any]]:
         if isinstance(maybe_earnings, list) and maybe_earnings:
             combined = current_week(maybe_earnings)
             if combined:
-                return combined
+                return (combined, []) if allow_partial else combined
 
     allow_live_fallback = os.getenv("CALENDAR_ALLOW_LIVE_EARNINGS_FALLBACK", "true").strip().lower() in {"1", "true", "yes", "on"}
     if not allow_live_fallback:
         raise EarningsCollectionError("No earnings snapshot and live fallback disabled")
 
     try:
+        if allow_partial:
+            from backend.clients import collect_calendar_earnings
+            rows, missing = collect_calendar_earnings(today, limit=limit, include_filings=include_filings)
+            return _normalize_earnings_items(rows), missing
         from backend.clients import get_weekly_earnings
         payload = get_weekly_earnings(limit=limit, include_links=limit is None, require_complete=True)
     except Exception as e:
@@ -1375,6 +1403,10 @@ def _normalize_earnings_items(items: list[dict[str, Any]]) -> list[dict[str, Any
     out: list[dict[str, Any]] = []
     for row in items:
         if not isinstance(row, dict):
+            continue
+        if row.get("source") == "sec-8k" and row.get("status") == "filed":
+            out.append({**row, "kind": "earnings", "event": "SEC 8-K Item 2.02",
+                        "report_date": None, "release_time": None})
             continue
         start = str(row.get("start") or "")
         symbol = row.get("symbol") or row.get("ticker")

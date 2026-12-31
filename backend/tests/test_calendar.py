@@ -1,4 +1,5 @@
 import concurrent.futures
+import json
 import threading
 from datetime import date
 from unittest.mock import Mock
@@ -46,6 +47,62 @@ def test_calendar_empty_success_is_cached(live_calendar):
     assert _calendar_request() == []
     assert live_calendar.call_count == 1
     assert live_calendar.call_args.kwargs["require_complete"] is True
+
+
+@pytest.fixture
+def earnings_only(live_calendar, monkeypatch):
+    for name in ("_daily_earnings", "_daily_failures", "_sec_results_cache"):
+        monkeypatch.setattr(clients, name, TTLCache())
+    day = Mock(side_effect=TimeoutError)
+    sec = Mock(return_value=[dict(ticker="ABC", event_date="2026-12-29", source="sec-8k",
+                                  status="filed", source_url="https://www.sec.gov/Archives/edgar/data/1/")])
+    monkeypatch.setattr(clients, "nasdaq_get_earnings_for_date", day)
+    monkeypatch.setattr(clients, "_sec_results_filings", sec)
+
+    def fetch(include=True, status=None):
+        return api.calendar(None, weeks=1, kind="earnings", status=status, country=None,
+                            importance=None, ticker=None, include_filings=include)
+
+    return fetch, day, sec
+
+
+def test_filings_opt_in_and_no_false_announcement(earnings_only):
+    fetch, _, sec = earnings_only
+    assert fetch(False).status_code == 503
+    sec.assert_not_called()
+    response = fetch()
+    assert response.status_code == 200
+    assert response.headers["Cache-Control"] == "no-store"
+    assert len(response.headers["X-Earnings-Failed-Dates"].split(",")) == 5
+    row, = json.loads(response.body)
+    assert row["status"] == "filed" and row["report_date"] is None
+    assert row["event_date"] == "2026-12-29"
+    assert fetch(status="upcoming").status_code == 503
+    sec.side_effect = clients.requests.Timeout()
+    assert fetch().status_code == 503
+
+
+def test_confirmed_empty_does_not_trigger_filings(earnings_only):
+    fetch, day, sec = earnings_only
+    day.side_effect = None
+    day.return_value = []
+    assert fetch() == []
+    sec.assert_not_called()
+
+
+def test_partial_earnings_preserve_results(earnings_only):
+    fetch, day, sec = earnings_only
+
+    def daily(d, **kwargs):
+        if d.day == 29:
+            return [dict(ticker="ABC", report_date=d.isoformat(), eps_actual="0", status="reported")]
+        raise TimeoutError
+
+    day.side_effect = daily
+    response = fetch()
+    assert len(response.headers["X-Earnings-Failed-Dates"].split(",")) == 4
+    assert json.loads(response.body)[0]["eps_actual"] == "0"
+    sec.assert_not_called()
 
 
 @pytest.fixture

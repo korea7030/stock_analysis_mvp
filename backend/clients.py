@@ -658,6 +658,136 @@ def nasdaq_get_earnings_for_date(
     return _retry(_call, attempts=1, base_sleep_s=0.5, max_sleep_s=4.0, label="nasdaq_fetch")
 
 
+_daily_earnings: TTLCache[list[dict[str, Any]]] = TTLCache(max_entries=64)
+_daily_failures: TTLCache[bool] = TTLCache(max_entries=64)
+_daily_lock = threading.Lock()
+_daily_pending: dict[str, concurrent.futures.Future] = {}
+_daily_pool = concurrent.futures.ThreadPoolExecutor(
+    max_workers=max(1, min(5, int(os.getenv("CALENDAR_FETCH_WORKERS", "4"))))
+)
+
+
+def _earnings_now_et() -> datetime | None:
+    try:
+        from zoneinfo import ZoneInfo
+
+        return datetime.now(ZoneInfo("America/New_York"))
+    except (ImportError, KeyError):
+        return None
+
+
+def _collect_earnings_day(day: date, anchor: date, key: str) -> None:
+    try:
+        rows = nasdaq_get_earnings_for_date(day, today=anchor, now_et=_earnings_now_et(), include_links=False)
+        # An empty list is a successful trading day with no announcements.
+        _daily_earnings.set(key, rows, 300)
+    except Exception as exc:
+        _daily_failures.set(key, True, 30)
+        print(f"[earnings] {day.isoformat()} failed: {type(exc).__name__}")
+    finally:
+        with _daily_lock:
+            _daily_pending.pop(key, None)
+
+
+_sec_results_cache: TTLCache[list[dict[str, Any]]] = TTLCache(max_entries=8)
+_sec_results_lock = threading.Lock()
+
+
+def _sec_results_filings(monday: date) -> list[dict[str, Any]]:
+    """Partial discovery only: an Item 2.02 filing is not an earnings calendar."""
+    import re
+
+    now = _earnings_now_et()
+    if now is None or now.date() < monday:
+        return []
+    end = min(now.date(), monday + timedelta(days=4))
+    key = f"{monday}:{end}"
+    with _sec_results_lock:
+        cached = _sec_results_cache.get(key)
+        if cached is not None:
+            return cached
+        _sec_results_cache.set(key, [], 60)
+        _limiter_acquire(SEC_LIMITER, "sec")
+        response = requests.get(
+            "https://efts.sec.gov/LATEST/search-index",
+            params={"forms": "8-K", "dateRange": "custom", "startdt": monday.isoformat(),
+                    "enddt": end.isoformat(), "q": '"results of operations and financial condition"'},
+            headers=_sec_headers(), timeout=(1, 3),
+        )
+        response.raise_for_status()
+        hits = response.json()["hits"]["hits"]
+        results = {}
+        for hit in hits:
+            row = hit.get("_source") or {}
+            if row.get("file_type") != "8-K" or "2.02" not in (row.get("items") or []):
+                continue
+            names, ciks = row.get("display_names"), row.get("ciks")
+            if not names or not ciks or len(names) != 1 or len(ciks) != 1:
+                continue
+            match = re.fullmatch(r"(.+?)\s+\(([A-Z][A-Z0-9.-]{0,14})\)\s+\(CIK (\d{10})\)", names[0])
+            accession = row.get("adsh") or ""
+            if not match or match[3] != ciks[0] or not re.fullmatch(r"\d{10}-\d{2}-\d{6}", accession):
+                continue
+            try:
+                filed = date.fromisoformat(row.get("file_date") or "")
+            except ValueError:
+                continue
+            if not monday <= filed <= end:
+                continue
+            ticker = match[2]
+            if ticker in results and results[ticker]["event_date"] >= filed.isoformat():
+                continue
+            folder = f"{int(match[3])}/{accession.replace('-', '')}"
+            results[ticker] = {
+                "ticker": ticker, "company": match[1], "source": "sec-8k",
+                "event_date": filed.isoformat(), "status": "filed",
+                "source_url": f"https://www.sec.gov/Archives/edgar/data/{folder}/{accession}-index.html",
+            }
+        rows = sorted(results.values(), key=lambda item: item["event_date"], reverse=True)
+        _sec_results_cache.set(key, rows, 300)
+        return rows
+
+
+def collect_calendar_earnings(
+    anchor_date: date | None = None, *, limit: int | None = None, wait_s: float = 1.5,
+    include_filings: bool = False,
+) -> tuple[list[dict[str, Any]], list[date]]:
+    """Keep Nasdaq gaps explicit even when related SEC filings are available."""
+    anchor = anchor_date or get_logical_today()
+    monday = anchor - timedelta(days=anchor.weekday())
+    days = [monday + timedelta(days=i) for i in range(5)]
+    # Status depends on the logical day, even within the same week.
+    keys = {d: f"{anchor.isoformat()}:{d.isoformat()}" for d in days}
+    futures = []
+    with _daily_lock:
+        for day in sorted(days, key=lambda d: (abs((d - anchor).days), d)):
+            key = keys[day]
+            if _daily_earnings.get(key) is not None or _daily_failures.get(key):
+                continue
+            if key not in _daily_pending:
+                _daily_pending[key] = _daily_pool.submit(_collect_earnings_day, day, anchor, key)
+            futures.append(_daily_pending[key])
+    if futures:
+        concurrent.futures.wait(futures, timeout=wait_s)
+
+    items, missing = [], []
+    for day, key in keys.items():
+        rows = _daily_earnings.get(key)
+        if rows is None:
+            missing.append(day)
+        else:
+            items.extend(dict(row) for row in rows)
+    if include_filings and not items and missing:
+        try:
+            filings = _sec_results_filings(monday)
+            return [dict(row) for row in filings[:limit]], missing
+        except (requests.RequestException, KeyError, TypeError, ValueError, AttributeError) as exc:
+            print(f"[earnings] SEC fallback unavailable: {type(exc).__name__}")
+    if limit is not None and limit > 0:
+        items = _select_calendar_earnings(items, limit=limit, anchor_date=anchor)
+    return items, missing
+
+
 def nasdaq_get_weekly_earnings(
     anchor_date: date | None = None,
     *,
@@ -671,14 +801,7 @@ def nasdaq_get_weekly_earnings(
     week_start = anchor_date - timedelta(days=anchor_date.weekday())
     days = [week_start + timedelta(days=i) for i in range(5)]
 
-    now_et: datetime | None = None
-    try:
-        from zoneinfo import ZoneInfo
-
-        now_et = datetime.now(ZoneInfo("America/New_York"))
-    except Exception:
-        now_et = None
-
+    now_et = _earnings_now_et()
     earnings: list[dict[str, Any]] = []
     fetch_days = days
     if limit is not None and limit > 0:
