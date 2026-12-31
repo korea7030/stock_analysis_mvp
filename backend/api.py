@@ -547,52 +547,54 @@ def earnings(request: Request):
 
 
 _actual_cache: TTLCache[dict[str, str]] = TTLCache(max_entries=128)
-_actual_locks = (threading.Lock(), threading.Lock())
+_actual_locks = tuple(threading.Lock() for _ in range(16))
 
 
 def _refresh_actual(key: str, event: str, start: datetime) -> None:
     from backend.clients import collect_official_actual
 
-    lock = _actual_locks[int(event == "Unemployment Claims")]
-    if not lock.acquire(blocking=False):
-        return
-    try:
+    with _actual_locks[hash(key) % len(_actual_locks)]:
         if _actual_cache.get(key) is not None:
             return
+        _actual_cache.set(key, {}, 300)
+    try:
         saved = load_response_cache(cache_key=key)
-        if isinstance(saved, dict) and saved.get("actual"):
+        if isinstance(saved, dict) and saved.get("status") == "reported":
             _actual_cache.set(key, saved, 86400)
             return
-        _actual_cache.set(key, {}, 300)
         result = collect_official_actual(event, start)
         if result:
             _actual_cache.set(key, result, 7 * 86400)
             save_response_cache(cache_key=key, payload=result, ttl_s=7 * 86400)
     except Exception as exc:
         print(f"[calendar] actual collection failed: {event} {type(exc).__name__}")
-    finally:
-        lock.release()
 
 
 def _with_official_actuals(items: list[dict[str, Any]], tasks: BackgroundTasks | None) -> list[dict[str, Any]]:
+    from backend.clients import official_report_key
+
     if tasks is None:
         return items
     output = []
     for item in items:
-        event = item.get("event")
-        if (item.get("source") == "forexfactory" and not item.get("actual")
-                and event in ("Unemployment Claims", "Crude Oil Inventories")):
+        event = official_report_key(str(item.get("event") or ""))
+        if item.get("source") == "forexfactory" and not item.get("actual"):
             try:
                 start = datetime.fromisoformat(str(item.get("start") or ""))
             except ValueError:
                 start = None
-            if start and start.utcoffset() is not None and start <= datetime.now(start.tzinfo):
-                key = f"official:v1:{event}:{start.isoformat()}"
+            due = start and start.utcoffset() is not None and start <= datetime.now(start.tzinfo)
+            if due and item.get("status") == "upcoming":
+                item = {**item, "status": "unknown"}
+            if due and event:
+                key = f"official:v2:{event}:{int(start.timestamp())}"
                 stored = _actual_cache.get(key)
                 if stored is None:
                     tasks.add_task(_refresh_actual, key, event, start)
-                elif stored.get("actual"):
-                    item = {**item, **stored, "status": "reported"}
+                elif stored.get("status") == "reported":
+                    item = {**item, **stored}
+                if not stored:
+                    item = {**item, "verification_pending": True}
         output.append(item)
     return output
 
@@ -607,6 +609,7 @@ def calendar(
     importance: Optional[str] = Query(None),
     ticker: Optional[str] = Query(None),
     background_tasks: BackgroundTasks = None,
+    weekly_feed: bool = False,
 ):
     rate_limit_response = _check_rate_limit(
         request,
@@ -623,6 +626,21 @@ def calendar(
     today = get_logical_today()
     week = today - timedelta(days=today.weekday())
     cache_key = f"calendar:v8:{week.isoformat()}:{cache_key}"
+
+    if weekly_feed:
+        if weeks != 1 or kind != "economic":
+            return _error_response(400, "invalid_query", "주간 경제지표만 조회할 수 있습니다.")
+        schedule = _weekly_schedule(week)
+        if not schedule or get_logical_today() != today:
+            return _error_response(503, "calendar_pending", "이번 주 경제지표 자료 준비 중입니다.")
+        rows = _filter_calendar_items(
+            _normalize_economic_items(schedule), start_date=week, end_date=week + timedelta(days=6),
+            kind=kind, country=country, importance=importance, status=None, ticker=ticker,
+        )
+        rows.sort(key=lambda row: (row["event_date"], row.get("release_time") or "99:99", row["event"]))
+        enriched = _with_official_actuals(rows, background_tasks)
+        statuses = _parse_csv_values(status)
+        return [row for row in enriched if not statuses or row["status"] in statuses]
 
     def present(rows):
         enriched = _with_official_actuals(rows, background_tasks)
@@ -1188,11 +1206,10 @@ def _fetch_earnings_items(limit: int | None = None) -> list[dict[str, Any]]:
     return _normalize_earnings_items(payload)
 
 
-def _forexfactory_fallback(failed_dates: list[date]) -> list[dict[str, Any]]:
+def _weekly_schedule(anchor: date) -> list[dict[str, Any]]:
     from backend.clients import forexfactory_get_weekly_economic_calendar
 
     # Rate limits apply to the feed, not to individual calendar filters.
-    anchor = failed_dates[0]
     week_key = (anchor - timedelta(days=anchor.weekday())).isoformat()
     with _ff_lock:
         events = _ff_cache.get(week_key)
@@ -1219,8 +1236,12 @@ def _forexfactory_fallback(failed_dates: list[date]) -> list[dict[str, Any]]:
                 _ff_cache.set("cooldown", [], delay)
                 print(f"[calendar] Forex Factory unavailable: {type(exc).__name__}, cooldown={delay}s")
                 return []
+    return events or []
+
+
+def _forexfactory_fallback(failed_dates: list[date]) -> list[dict[str, Any]]:
     missing = {day.isoformat() for day in failed_dates}
-    return [item for item in events or [] if item["source_date"] in missing]
+    return [item for item in _weekly_schedule(failed_dates[0]) if item["source_date"] in missing]
 
 
 def _load_economic_items_from_cron(

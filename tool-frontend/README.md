@@ -12,6 +12,22 @@ The dashboard implementation remains in `../frontend/components/SecFilingDashboa
 
 Both site URL values must be HTTP(S) origins without a path, query, hash, or credentials, and they must be different.
 
+## Economic calendar
+
+The standalone dashboard requests `GET /calendar?kind=economic&weeks=1&weekly_feed=true`
+from the configured backend. This mode returns the full Korean-week USD schedule
+from Forex Factory, without the combined calendar's item cap. Other queries
+retain the existing API behavior. Invalid mode combinations return 400; a missing
+weekly feed returns 503, not an empty calendar. The existing Worker snapshot
+can render first or act as a fallback. Importance filters run locally.
+
+The backend caches the weekly feed for one hour. It checks registered official
+reports after their scheduled release in background tasks. A document can be
+`reported` with an `actual_source_url` and no numeric `actual`. Unknown indicators
+remain visible; missing forecasts and actuals are not inferred. While the tool
+is open, it refreshes every five minutes and makes one earlier check after
+15 seconds for `verification_pending` results. This does not require a new scheduler.
+
 ## Commands
 
 Run tool commands from the repository root so npm installs both frontend workspaces and shared imports resolve through the root `node_modules` directory:

@@ -48,6 +48,65 @@ def test_calendar_empty_success_is_cached(live_calendar):
     assert live_calendar.call_args.kwargs["require_complete"] is True
 
 
+@pytest.fixture
+def weekly(calendar_api, monkeypatch):
+    monkeypatch.setattr(api, "get_logical_today", lambda: date(2025, 1, 1))
+    monkeypatch.setattr(api, "_ff_cache", TTLCache())
+    monkeypatch.setattr(api, "_actual_cache", TTLCache())
+    feed = Mock()
+    monkeypatch.setattr(clients.requests, "get", feed)
+
+    def fetch(tasks=None, importance=None):
+        return api.calendar(None, weeks=1, kind="economic", weekly_feed=True, status=None,
+                            importance=importance, country=None, ticker=None, background_tasks=tasks)
+
+    return feed, fetch
+
+
+def test_weekly_unknown_indicators_and_korean_week(weekly):
+    feed, fetch = weekly
+    row = dict(country="USD", date="2024-12-29T20:00:00-05:00", impact="Medium")
+    feed.return_value.json.return_value = [
+        *[dict(row, title=f"New {i}") for i in range(30)],
+        dict(row, title="New 0", actual=0), dict(row, title="New 0"),
+        dict(row, title="Other", country="CAD"),
+        dict(row, title="Next week", date="2025-01-05T20:00:00-05:00"),
+    ]
+    rows = fetch(api.BackgroundTasks())
+    assert len(rows) == 30
+    assert rows[0]["event_date"] == "2024-12-30"
+    assert rows[0]["actual"] == "0"
+    assert fetch(importance="high") == []
+    assert feed.call_count == 1
+
+
+def test_weekly_document_without_numeric_actual(weekly, monkeypatch):
+    feed, fetch = weekly
+    feed.return_value.json.return_value = [
+        dict(country="USD", date="2025-01-01T14:00:00-05:00", title="FOMC Meeting Minutes")
+    ]
+    link = "https://www.federalreserve.gov/monetarypolicy/fomcminutes20241211.htm"
+    verifier = Mock(return_value={"status": "reported", "actual_source_url": link})
+    monkeypatch.setattr(clients, "collect_official_actual", verifier)
+    tasks = api.BackgroundTasks()
+    assert fetch(tasks)[0]["verification_pending"]
+    task, = tasks.tasks
+    task.func(*task.args)
+    task.func(*task.args)
+    row, = fetch(api.BackgroundTasks())
+    assert row["status"] == "reported" and row["actual"] is None
+    assert row["actual_source_url"] == link
+    assert verifier.call_count == 1
+
+
+def test_weekly_unavailable_is_not_empty_and_has_cooldown(weekly):
+    feed, fetch = weekly
+    feed.side_effect = TimeoutError
+    assert fetch().status_code == 503
+    assert fetch().status_code == 503
+    assert feed.call_count == 1
+
+
 def test_calendar_failure_is_not_cached_and_recovers(live_calendar, monkeypatch):
     save = Mock()
     monkeypatch.setattr(api, "save_response_cache", save)

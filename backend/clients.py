@@ -807,61 +807,131 @@ def get_weekly_earnings(
     return merged
 
 
-_ACTUAL_REPORTS = {
-    "Unemployment Claims": "https://www.dol.gov/ui/data.pdf",
-    "Crude Oil Inventories": "https://www.eia.gov/petroleum/supply/weekly/pdf/table1.pdf",
+def _eia_crude_change(content: bytes, release: date, period: date) -> str | None:
+    import re
+
+    table = BeautifulSoup(content, "html.parser")
+    stamp = table.select_one("td.Update")
+    if not stamp or "Thousand Barrels" not in table.get_text(" ", strip=True):
+        return None
+    try:
+        reported = datetime.strptime(stamp.get_text(strip=True), "Release Date: %m/%d/%Y")
+        if reported.date() != release:
+            return None
+        # WCESTUS1 excludes strategic reserves. Never substitute a neighboring series.
+        links = table.select('tr.DataRow a[href*="s=WCESTUS1&"]')
+        if len(links) != 1:
+            return None
+        row = links[0].find_parent("tr", class_="DataRow")
+        headers = [th.get_text(strip=True) for th in row.find_parent("table").find_all("th")]
+        dates = [datetime.strptime(h, "%m/%d/%y").date() for h in headers
+                 if re.fullmatch(r"\d{1,2}/\d{1,2}/\d{2}", h)]
+        values = [td.get_text(strip=True) for td in row.select("td.DataB, td.Current2")]
+        if len(dates) != len(values) or dates[-2:] != [period - timedelta(days=7), period]:
+            return None
+        if not all(re.fullmatch(r"(?:\d+|\d{1,3}(?:,\d{3})+)", v) for v in values[-2:]):
+            return None
+        previous, current = (int(v.replace(",", "")) for v in values[-2:])
+        return f"{(current - previous) / 1000:.3f}M"
+    except ValueError:
+        return None
+
+
+def _fomc_minutes(content: bytes, release: date) -> dict[str, str] | None:
+    import re
+    import xml.etree.ElementTree as ET
+    from email.utils import parsedate_to_datetime
+    from zoneinfo import ZoneInfo
+
+    eastern = ZoneInfo("America/New_York")
+    origin = "https://www.federalreserve.gov"
+    for item in ET.fromstring(content).findall("./channel/item"):
+        title = item.findtext("title") or ""
+        if not title.startswith("Minutes of the Federal Open Market Committee,"):
+            continue
+        try:
+            published = parsedate_to_datetime(item.findtext("pubDate") or "")
+        except (ValueError, TypeError, OverflowError):
+            continue
+        if published.utcoffset() is None or published > datetime.now(timezone.utc):
+            continue
+        # Match the US publication day, not the meeting date or the Korean day.
+        if published.astimezone(eastern).date() != release:
+            continue
+        link = item.findtext("link") or ""
+        prefix = f"{origin}/newsevents/pressreleases/monetary{release:%Y%m%d}"
+        if not re.fullmatch(re.escape(prefix) + r"[a-z]\.htm", link):
+            continue
+        response = requests.get(link, timeout=(3, 5))
+        response.raise_for_status()
+        page = BeautifulSoup(response.content, "html.parser")
+        paths = {a["href"] for a in page.select("a[href]")
+                 if re.fullmatch(r"/monetarypolicy/fomcminutes\d{8}\.htm", a["href"])}
+        if len(paths) == 1:
+            return {"status": "reported", "actual_source_url": origin + paths.pop()}
+    return None
+
+
+def _claims_release(content: bytes, release: date) -> dict[str, str] | None:
+    import io
+    import re
+    import pdfplumber
+
+    period = release - timedelta(days=(release.weekday() - 5) % 7 or 7)
+    with pdfplumber.open(io.BytesIO(content)) as pdf:
+        text = " ".join((pdf.pages[0].extract_text() or "").split())
+    stamp = re.search(r"\(Eastern\) \w+, (\w+ \d{1,2}, \d{4})", text)
+    if not stamp or datetime.strptime(stamp[1], "%B %d, %Y").date() != release:
+        return None
+    week = f"{period:%B} {period.day}"
+    match = re.search(
+        rf"week ending {week}, the advance figure for seasonally adjusted initial claims was ([\d,]+)\b",
+        text, re.I,
+    )
+    if not match:
+        return None
+    actual = f"{int(match[1].replace(',', '')) / 1000:g}K"
+    return {"actual": actual, "actual_period_end": period.isoformat()}
+
+
+def _petroleum_release(content: bytes, release: date) -> dict[str, str] | None:
+    period = release - timedelta(days=(release.weekday() - 4) % 7 or 7)
+    actual = _eia_crude_change(content, release, period)
+    return {"actual": actual, "actual_period_end": period.isoformat()} if actual else None
+
+
+# Optional verification adapters, not an allowlist for the calendar itself.
+_REPORTS = {
+    "fomc meeting minutes": ("https://www.federalreserve.gov/feeds/press_monetary.xml", _fomc_minutes),
+    "unemployment claims": ("https://www.dol.gov/ui/data.pdf", _claims_release),
+    "crude oil inventories": ("https://www.eia.gov/dnav/pet/pet_stoc_wstk_dcu_nus_w.htm", _petroleum_release),
 }
 
 
+def official_report_key(event: str) -> str | None:
+    key = " ".join(event.casefold().split())
+    return key if key in _REPORTS else None
+
+
 def collect_official_actual(event: str, start: datetime) -> dict[str, str] | None:
-    """Match an aware scheduled release to its US reporting week, never a forecast."""
-    import io
-    import re
     from zoneinfo import ZoneInfo
 
-    import pdfplumber
-
-    if event not in _ACTUAL_REPORTS or start.utcoffset() is None or start > datetime.now(timezone.utc):
+    key = official_report_key(event)
+    if not key or start.utcoffset() is None or start > datetime.now(timezone.utc):
         return None
-    eastern = start.astimezone(ZoneInfo("America/New_York"))
-    release = eastern.date()
-    claims = event == "Unemployment Claims"
-    # Claims cover the preceding Saturday; petroleum stocks the preceding Friday.
-    period = release - timedelta(days=(release.weekday() - (5 if claims else 4)) % 7)
-    url = _ACTUAL_REPORTS[event]
+    url, parse = _REPORTS[key]
     response = requests.get(url, timeout=(3, 5))
     response.raise_for_status()
-    with pdfplumber.open(io.BytesIO(response.content)) as pdf:
-        text = " ".join((pdf.pages[0].extract_text() or "").split())
-
-    if claims:
-        stamp = re.search(r"\(Eastern\) \w+, (\w+ \d{1,2}, \d{4})", text)
-        if not stamp or datetime.strptime(stamp[1], "%B %d, %Y").date() != release:
-            return None
-        week = f"{period:%B} {period.day}"
-        match = re.search(
-            rf"week ending {week}, the advance figure for seasonally adjusted initial claims was ([\d,]+)\b",
-            text, re.I,
-        )
-        if not match:
-            return None
-        actual = f"{int(match[1].replace(',', '')) / 1000:g}K"
-    else:
-        if f"U.S. Petroleum Balance Sheet, Week Ending {period:%m/%d/%Y}" not in text:
-            return None
-        match = re.search(
-            r"Commercial \(Excluding SPR\)\d*\.*\s+[\d,]+\.\d+\s+[\d,]+\.\d+\s+(-?\d+\.\d+)\s", text
-        )
-        if not match:
-            return None
-        actual = match[1] + "M"
-    return {"actual": actual, "actual_source_url": url, "actual_period_end": period.isoformat()}
+    result = parse(response.content, start.astimezone(ZoneInfo("America/New_York")).date())
+    if not result:
+        return None
+    return {"status": "reported", "actual_source_url": url, **result}
 
 
 def forexfactory_get_weekly_economic_calendar(
     anchor_date: date | None = None, *, timeout_s: float = 5
 ) -> list[dict[str, Any]]:
-    """Read the current week's USD schedule, not a source of published actuals."""
+    """Include all USD events in the Korean week, even without a known verifier."""
     from zoneinfo import ZoneInfo
 
     today = anchor_date or get_logical_today()
@@ -876,7 +946,8 @@ def forexfactory_get_weekly_economic_calendar(
     if not isinstance(rows, list) or not rows:
         raise ValueError("Missing Forex Factory weekly calendar")
 
-    events = []
+    events = {}
+    now = datetime.now(korea)
     for row in rows:
         if not isinstance(row, dict) or not row.get("country"):
             raise ValueError("Invalid Forex Factory calendar row")
@@ -890,7 +961,13 @@ def forexfactory_get_weekly_economic_calendar(
         if not monday <= local.date() < monday + timedelta(days=7):
             continue
         importance = str(row.get("impact") or "").strip().lower()
-        events.append({
+        actual = None
+        if local <= now and not _is_missing_text(row.get("actual")):
+            actual = str(row["actual"]).strip()
+        identity = (local, " ".join(title.casefold().split()))
+        if identity in events and actual is None:
+            continue
+        events[identity] = {
             "source": "forexfactory",
             "source_date": start.astimezone(eastern).date().isoformat(),
             "event": title,
@@ -901,12 +978,12 @@ def forexfactory_get_weekly_economic_calendar(
             "importance": importance if importance in {"high", "medium", "low"} else infer_economic_importance(title),
             "consensus": None if _is_missing_text(row.get("forecast")) else str(row["forecast"]).strip(),
             "previous": None if _is_missing_text(row.get("previous")) else str(row["previous"]).strip(),
-            "actual": None,
-            "status": "upcoming" if local > datetime.now(korea) else "unknown",
-        })
+            "actual": actual,
+            "status": "upcoming" if local > now else "reported" if actual else "unknown",
+        }
     if not events:
         raise ValueError("No matching USD events for the requested week")
-    return events
+    return list(events.values())
 
 
 def nasdaq_get_economic_calendar_for_date(

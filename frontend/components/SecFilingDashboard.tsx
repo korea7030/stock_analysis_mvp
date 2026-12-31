@@ -161,22 +161,21 @@ function ForexFactorySchedule({ item }: { item: CalendarItem & {
     return () => window.clearTimeout(timer);
   }, [pending, release, now]);
 
-  const status = item.actual ? "실제값 확인" : pending ? "발표 예정" : "실제값 미확인";
-  const source = item.event === "Unemployment Claims" && item.actual_source_url === "https://www.dol.gov/ui/data.pdf"
-    ? "미국 노동부"
-    : item.event === "Crude Oil Inventories" && item.actual_source_url === "https://www.eia.gov/petroleum/supply/weekly/pdf/table1.pdf"
-      ? "미국 에너지정보청(EIA)" : null;
+  const status = item.actual ? "실제값 확인" : item.status === "reported" ? "발표 완료"
+    : pending ? "발표 예정" : "발표 미확인";
+  const link = item.actual_source_url;
+  const official = link && /^https:\/\/www\.(?:dol|eia|federalreserve)\.gov\//.test(link);
   const end = item.actual_period_end;
   const validEnd = end && /^\d{4}-\d{2}-\d{2}$/.test(end) && Number.isFinite(Date.parse(end))
     && new Date(end).toISOString().slice(0, 10) === end;
   return (
     <p className="mt-1 text-xs text-indigo-800">
       일정 출처: Forex Factory · {status}
-      {item.actual && source && validEnd && (
+      {official && (
         <span className="mt-1 block leading-5">
-          통계 대상 주 종료일: {end}<br />
-          실제값 출처: <a href={item.actual_source_url ?? undefined} target="_blank" rel="noopener noreferrer"
-            className="underline underline-offset-2">{source} 최신 보고서(PDF)</a>
+          {validEnd && <>통계 기준일: {end}<br /></>}
+          <a href={link} target="_blank" rel="noopener noreferrer"
+            className="underline underline-offset-2">공식 발표 원문 · {new URL(link).hostname}</a>
         </span>
       )}
     </p>
@@ -190,7 +189,7 @@ export default function SecFilingDashboard({
   const [form, setForm] = useState<FilingForm>("10-Q");
   const [data, setData] = useState<AnalyzeResponse | null>(null);
   const [earnings, setEarnings] = useState<CalendarItem[]>([]);
-  const [economic, setEconomic] = useState<CalendarItem[]>([]);
+  const [economicRows, setEconomicRows] = useState<CalendarItem[]>([]);
   const [economicLoading, setEconomicLoading] = useState(true);
   const [economicError, setEconomicError] = useState<string | null>(null);
   const [failedDates, setFailedDates] = useState("");
@@ -402,41 +401,64 @@ export default function SecFilingDashboard({
     };
   }, [apiBaseUrl]);
 
-  // Only the standalone tool serves the R2 Worker; the publication route uses Cloud Run.
-  const economicUrl = publicationOrigin ? "/api/calendar" : `${normalizeBaseUrl(apiBaseUrl)}/calendar`;
+  const economicUrl = normalizeBaseUrl(apiBaseUrl);
   useEffect(() => {
-    if (!economicUrl.startsWith("/") && !isValidBaseUrl(economicUrl)) return;
+    if (!configReady || !isValidBaseUrl(economicUrl)) return;
     const controller = new AbortController();
     const { signal } = controller;
-    async function loadEconomic() {
-      setEconomicLoading(true);
-      setEconomicError(null);
-      setFailedDates("");
-      setEconomic([]);
+    let timer: number | undefined;
+    let live = false;
+    let displayed = false;
+    let snapshotDone = !publicationOrigin;
+    let liveFailed = false;
+
+    async function load(snapshot: boolean, followUp = false) {
+      const url = snapshot ? "/api/calendar" : economicUrl + "/calendar";
       const params = new URLSearchParams({ weeks: "1", kind: "economic" });
-      if (economicImportance !== "all") params.set("importance", economicImportance);
+      if (!snapshot && publicationOrigin) params.set("weekly_feed", "true");
+      let retry = false;
       try {
-        const response = await fetch(`${economicUrl}?${params}`, { signal });
-        if (response.status === 503 && (await response.json()).code === "calendar_pending") {
-          if (!signal.aborted) setEconomicError("이번 주 경제지표 자료 준비 중입니다.");
-          return;
-        }
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const response = await fetch(`${url}?${params}`, {
+          signal: AbortSignal.any([signal, AbortSignal.timeout(9000)]),
+        });
+        if (!response.ok) throw new Error(String(response.status));
         const items = await response.json();
         if (!Array.isArray(items)) throw new Error("Invalid economic response");
-        if (!signal.aborted) {
-          setEconomic(items.filter((it) => it?.kind?.toLowerCase() === "economic"));
-          setFailedDates(response.headers.get("X-Economic-Failed-Dates")?.split(",").join(", ") ?? "");
+        if (signal.aborted || (snapshot && live)) return;
+        const rows = items.filter((it) => it?.kind === "economic");
+        if (!snapshot) {
+          live = true;
+          liveFailed = false;
+          retry = !followUp && rows.some((row) => row.verification_pending);
         }
+        displayed = true;
+        setEconomicRows(rows);
+        setEconomicError(null);
+        setFailedDates(response.headers.get("X-Economic-Failed-Dates")?.split(",").join(", ") ?? "");
+        setEconomicLoading(false);
       } catch {
-        if (!signal.aborted) setEconomicError("경제지표를 불러오지 못했습니다.");
+        if (!snapshot) liveFailed = true;
       } finally {
-        if (!signal.aborted) setEconomicLoading(false);
+        if (snapshot) snapshotDone = true;
+        if (!signal.aborted && snapshotDone && liveFailed) {
+          setEconomicLoading(false);
+          setEconomicError(displayed ? "최신 발표 확인이 지연되어 마지막 조회 결과를 표시합니다." : "경제지표를 불러오지 못했습니다.");
+        }
+        if (!signal.aborted && !snapshot && publicationOrigin) {
+          timer = window.setTimeout(() => load(false, retry), retry ? 15000 : 300000);
+        }
       }
     }
-    loadEconomic();
-    return () => controller.abort();
-  }, [economicUrl, economicImportance]);
+    if (publicationOrigin) void load(true);
+    void load(false);
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [economicUrl, publicationOrigin, configReady]);
+
+  const economic = economicImportance === "all" ? economicRows
+    : economicRows.filter((row) => row.importance === economicImportance);
 
   const upcomingAll = earnings.filter((it) => (it.status || "").toLowerCase() !== "reported");
   const reportedAll = earnings.filter((it) => (it.status || "").toLowerCase() === "reported");
