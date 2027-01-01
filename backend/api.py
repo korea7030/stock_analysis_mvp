@@ -599,6 +599,60 @@ def _with_official_actuals(items: list[dict[str, Any]], tasks: BackgroundTasks |
     return output
 
 
+_ir_lock = threading.Lock()
+
+
+def _refresh_ir(today: date) -> None:
+    from backend import ir_calendar as ir
+
+    key = f"ir:{today}"
+    with _ir_lock:
+        if _calendar_cache.get(key + ":busy") is not None:
+            return
+        _calendar_cache.set(key + ":busy", [], 900)
+    week = today - timedelta(days=today.weekday())
+    end = week + timedelta(days=6)
+    rows = {r["ticker"]: r for r in _calendar_cache.get(key) or [] if r["status"] == "reported"}
+    try:
+        notices, _ = ir.collect_ir_notices()
+        for notice in sorted(notices, key=lambda n: n.published_at, reverse=True):
+            if not week - timedelta(days=100) <= notice.published_at.date() <= end + timedelta(days=1):
+                continue
+            try:
+                release = ir.extract_ir_release(notice)
+                if not release or notice.ticker in rows or not week <= release.release_date <= end:
+                    continue
+                row = dict(ticker=notice.ticker, source="ir", source_url=notice.url,
+                           report_date=release.release_date.isoformat(), status="upcoming")
+                if release.release_date >= today:
+                    rows[notice.ticker] = row
+                if release.release_date <= today:
+                    actual = ir.collect_sec_actual(release)
+                    if actual:
+                        rows[notice.ticker] = dict(row, status="reported", source="sec-xbrl",
+                            accession=actual.accession, eps_basis="US-GAAP diluted",
+                            period_end=actual.period_end.isoformat(), filed=actual.filed.isoformat(),
+                            eps_actual=str(actual.diluted_eps), revenue_actual=f"${actual.revenue_usd:,}")
+            except Exception as exc:
+                print(f"[calendar] IR {notice.ticker}: {type(exc).__name__}")
+        events, _ = ir.collect_ir_events()
+        for event in events:
+            if event.kind != "release":
+                continue
+            start = event.start
+            timed = isinstance(start, datetime)
+            local = start.astimezone(ir.ZoneInfo("America/New_York")) if timed else start
+            day = local.date() if timed else local
+            if today <= day <= end and (not timed or start > datetime.now(start.tzinfo)):
+                rows.setdefault(event.ticker, dict(ticker=event.ticker, source="ir", source_url=event.url,
+                    report_date=day.isoformat(), release_time=local.strftime("%H:%M ET") if timed else None,
+                    status="upcoming"))
+    except Exception as exc:
+        print(f"[calendar] IR refresh: {type(exc).__name__}")
+    if rows:
+        _calendar_cache.set(key, _normalize_earnings_items(list(rows.values())), 3600)
+
+
 @app.get("/calendar", response_model=list[dict[str, Any]])
 def calendar(
     request: Request,
@@ -645,11 +699,32 @@ def calendar(
         statuses = _parse_csv_values(status)
         return [row for row in enriched if not statuses or row["status"] in statuses]
 
+    ir_rows = []
+    if include_filings:
+        key = f"ir:{today}"
+        if background_tasks is not None and _calendar_cache.get(key + ":busy") is None:
+            background_tasks.add_task(_refresh_ir, today)
+        ir_rows = _filter_calendar_items(_calendar_cache.get(key) or [], start_date=week,
+            end_date=week + timedelta(days=6), kind=kind, country=country, importance=importance,
+            status=None, ticker=ticker)
+
     def present(rows):
         enriched = _with_official_actuals(rows, background_tasks)
+        if ir_rows:
+            # Keep 8-K filings separate and never pair consensus EPS with SEC GAAP.
+            by_symbol = {r["ticker"]: r for r in ir_rows}
+            for row in enriched:
+                symbol = str(row.get("ticker") or "").upper()
+                if row.get("status") == "reported" or (row.get("status") != "filed"
+                        and by_symbol.get(symbol, {}).get("status") == "upcoming"
+                        and row.get("report_date") == by_symbol[symbol]["report_date"]):
+                    by_symbol.pop(symbol, None)
+            enriched = list(by_symbol.values()) + [r for r in enriched if r.get("status") == "filed"
+                        or str(r.get("ticker") or "").upper() not in by_symbol]
         statuses = _parse_csv_values(status)
         if statuses:
             enriched = [row for row in enriched if str(row.get("status") or "").lower() in statuses]
+        if statuses or ir_rows:
             cfg = _load_calendar_filter_config()
             total = int(cfg.get("desired_total", 23) or 23)
             if total > 0:
@@ -679,6 +754,7 @@ def calendar(
                 cache_key=cache_key, weeks=weeks, kind=kind, status=status,
                 country=country, importance=importance, ticker=ticker,
                 present=present, include_filings=include_filings,
+                background_tasks=background_tasks,
             )
             return result if isinstance(result, JSONResponse) else present(result)
         except EarningsCollectionError as exc:
@@ -686,6 +762,8 @@ def calendar(
             snapshot = _calendar_cache.get("last:" + cache_key)
             if snapshot is None:
                 snapshot = load_response_cache(cache_key="last:" + cache_key)
+            if snapshot is None and ir_rows and present([]):
+                snapshot = []
             if isinstance(snapshot, list):
                 if _parse_csv_values(kind) == {"earnings"}:
                     return JSONResponse(
@@ -712,6 +790,7 @@ def _fetch_calendar_payload(
     importance: Optional[str],
     ticker: Optional[str],
     include_filings: bool = False,
+    background_tasks: BackgroundTasks | None = None,
 ) -> list[dict[str, Any]] | JSONResponse:
     today = get_logical_today()
     start_date = today - timedelta(days=today.weekday())
@@ -727,9 +806,23 @@ def _fetch_calendar_payload(
         economic_limit = max(0, desired_total - earnings_cap)
     missing_earnings = []
     if _parse_csv_values(kind) == {"earnings"}:
+        nonblocking = include_filings and background_tasks is not None
+        previous = None
+        if nonblocking:
+            previous = _calendar_cache.get("last:" + cache_key)
+            if previous is None:
+                previous = load_response_cache(cache_key="last:" + cache_key)
         earnings_items, missing_earnings = _fetch_earnings_items(
-            limit=fast_earnings_limit, allow_partial=True, include_filings=include_filings
+            limit=fast_earnings_limit, allow_partial=True,
+            include_filings=include_filings and not previous,
+            background_tasks=background_tasks if nonblocking else None,
         )
+        if missing_earnings and isinstance(previous, list):
+            # Backfill only unavailable dates, never a confirmed empty date or a moved ticker.
+            gaps = {day.isoformat() for day in missing_earnings}
+            seen = {row.get("ticker") for row in earnings_items}
+            earnings_items.extend(row for row in previous
+                                  if row.get("event_date") in gaps and row.get("ticker") not in seen)
         # Older dashboards interpret every non-reported row as an upcoming result.
         if not include_filings:
             earnings_items = [row for row in earnings_items if row.get("status") != "filed"]
@@ -1192,7 +1285,8 @@ def _save_metrics_to_history(ticker: str, form: str, schema: dict[str, Any]) -> 
 
 
 def _fetch_earnings_items(
-    limit: int | None = None, *, allow_partial: bool = False, include_filings: bool = False
+    limit: int | None = None, *, allow_partial: bool = False, include_filings: bool = False,
+    background_tasks: BackgroundTasks | None = None,
 ) -> list[dict[str, Any]] | tuple[list[dict[str, Any]], list[date]]:
     """Prefer weekly snapshots. Only the earnings-only calendar accepts partial data."""
     cron_payload = _load_json_from_env_path("CRON_EARNINGS_CALENDAR_PATH", "backend/data/earnings_calendar.json")
@@ -1224,7 +1318,14 @@ def _fetch_earnings_items(
     try:
         if allow_partial:
             from backend.clients import collect_calendar_earnings
-            rows, missing = collect_calendar_earnings(today, limit=limit, include_filings=include_filings)
+            # The daily pool starts missing dates and coalesces concurrent requests.
+            rows, missing = collect_calendar_earnings(
+                today, limit=limit, include_filings=include_filings,
+                wait_s=0 if background_tasks is not None else 1.5,
+            )
+            if missing and background_tasks is not None:
+                # Keep request-scoped CPU available for pending jobs after sending the response.
+                background_tasks.add_task(collect_calendar_earnings, today, wait_s=12)
             return _normalize_earnings_items(rows), missing
         from backend.clients import get_weekly_earnings
         payload = get_weekly_earnings(limit=limit, include_links=limit is None, require_complete=True)
