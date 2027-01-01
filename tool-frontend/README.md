@@ -19,9 +19,13 @@ If Nasdaq dates are unavailable and there are no earnings rows, related SEC
 8-K Item 2.02 filings can appear as `status=filed` with a filing date
 (`event_date`) and EDGAR link (`source_url`), not an earnings announcement date.
 This is a partial set, not a forecast feed. Incomplete responses are not cached
-as full weeks. The dashboard reads `X-Earnings-Failed-Dates` and retries once
-after 30 seconds on incomplete or failed requests. A confirmed empty schedule
-does not trigger an SEC search.
+as full weeks. For missing dates, the backend can reuse daily Nasdaq results
+for up to six hours in the same server process. A confirmed empty day replaces
+its snapshot. The dashboard retains previously shown releases for dates in
+`X-Earnings-Failed-Dates` unless a newer row for the same ticker is available.
+Incomplete or failed requests retry after successive delays of 30, 60 and
+120 seconds, then offer manual retry. A complete empty schedule clears the
+display and does not trigger an SEC search.
 
 ## Economic calendar
 

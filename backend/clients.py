@@ -613,6 +613,8 @@ def nasdaq_get_earnings_for_date(
                 raise EarningsCollectionError("Invalid Nasdaq earnings row")
             ticker_raw = row.get("symbol")
             ticker = str(ticker_raw).strip().upper() if ticker_raw else None
+            if not ticker or not isinstance(ticker_raw, str):
+                raise EarningsCollectionError("Missing Nasdaq earnings symbol")
             company_raw = row.get("name")
             company = str(company_raw).strip() if company_raw else None
 
@@ -679,11 +681,14 @@ def _earnings_now_et() -> datetime | None:
 def _collect_earnings_day(day: date, anchor: date, key: str) -> None:
     try:
         rows = nasdaq_get_earnings_for_date(day, today=anchor, now_et=_earnings_now_et(), include_links=False)
-        # An empty list is a successful trading day with no announcements.
-        _daily_earnings.set(key, rows, 300)
+        # A confirmed empty day must also replace its last successful snapshot.
+        with _daily_lock:
+            _daily_earnings.set(f"last:{key}", rows, 6 * 3600)
+            _daily_earnings.set(key, rows, 300)
     except Exception as exc:
         _daily_failures.set(key, True, 30)
-        print(f"[earnings] {day.isoformat()} failed: {type(exc).__name__}")
+        print(f"[earnings] {day.isoformat()} failed: {type(exc).__name__} "
+              f"http_status={_exception_status_code(exc)}")
     finally:
         with _daily_lock:
             _daily_pending.pop(key, None)
@@ -770,13 +775,30 @@ def collect_calendar_earnings(
     if futures:
         concurrent.futures.wait(futures, timeout=wait_s)
 
-    items, missing = [], []
-    for day, key in keys.items():
-        rows = _daily_earnings.get(key)
-        if rows is None:
-            missing.append(day)
-        else:
-            items.extend(dict(row) for row in rows)
+    items, missing, fallback = [], [], []
+    with _daily_lock:
+        for day, key in keys.items():
+            rows = _daily_earnings.get(key)
+            if rows is None:
+                missing.append(day)
+                saved = _daily_earnings.get(f"last:{key}")
+                if saved is None:
+                    saved = _daily_earnings.get(f"last:{anchor - timedelta(days=1)}:{day}")
+                fallback.extend(saved or [])
+            else:
+                items.extend(dict(row) for row in rows)
+
+    # Keep gaps visible. A newer date for the same ticker supersedes stale schedules.
+    seen = {row.get("ticker") for row in items}
+    for row in fallback:
+        ticker = row.get("ticker")
+        if not ticker or ticker in seen:
+            continue
+        actual = any(not _is_missing_text(row.get(k)) for k in ("eps_actual", "revenue_actual"))
+        if not actual and (row.get("status") != "upcoming" or row.get("report_date", "") < anchor.isoformat()):
+            continue
+        items.append({**row, "status": "reported"} if actual else dict(row))
+        seen.add(ticker)
     if include_filings and not items and missing:
         try:
             filings = _sec_results_filings(monday)

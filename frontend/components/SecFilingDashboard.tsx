@@ -19,6 +19,7 @@ import type { AiSummaryResponse, AnalyzeResponse, CalendarItem, FilingForm, Metr
 import { annotateTableHTML } from "@/lib/filingTables";
 
 const EARNINGS_PAGE_SIZE = 8;
+const EARNINGS_RETRY_MS = [30000, 60000, 120000];
 const FILING_FORMS: readonly FilingForm[] = ["10-Q", "10-K", "6-K", "8-K", "20-F"];
 const FAVORITES_KEY = "stock-analysis-mvp:favorites";
 const RECENT_KEY = "stock-analysis-mvp:recent";
@@ -196,6 +197,8 @@ export default function SecFilingDashboard({
   const [earningsLoading, setEarningsLoading] = useState(true);
   const [earningsGaps, setEarningsGaps] = useState<string[]>([]);
   const [earningsError, setEarningsError] = useState<string | null>(null);
+  const [earningsReload, setEarningsReload] = useState(0);
+  const [earningsRetryPending, setEarningsRetryPending] = useState(false);
   const [upcomingPage, setUpcomingPage] = useState(1);
   const [reportedPage, setReportedPage] = useState(1);
   const [economicPage, setEconomicPage] = useState(1);
@@ -370,9 +373,10 @@ export default function SecFilingDashboard({
     const controller = new AbortController();
     const { signal } = controller;
     let timer: number | undefined;
-    let displayed = false;
+    let attempts = 0;
 
-    async function loadEarnings(retry = false) {
+    async function loadEarnings() {
+      let incomplete = true;
       try {
         const params = new URLSearchParams({ weeks: "1", kind: "earnings", include_filings: "true" });
         const er = await fetch(`${baseUrl}/calendar?${params}`, {
@@ -384,20 +388,30 @@ export default function SecFilingDashboard({
         const payload = await er.json();
         if (!Array.isArray(payload)) throw new Error("Invalid earnings response");
         if (signal.aborted) return;
-        const gaps = er.headers.get("X-Earnings-Failed-Dates")?.split(",").filter(Boolean) ?? [];
-        const rows = payload.filter((it) => it?.kind === "earnings");
-        if (displayed && gaps.length && !rows.length) return;
-        displayed = rows.length > 0;
-        setEarnings(rows);
+        const gaps = er.headers.get("X-Earnings-Failed-Dates")?.split(",").map(d => d.trim()).filter(Boolean) ?? [];
+        const rows: CalendarItem[] = payload.filter((it) => it?.kind === "earnings");
+        if (rows.length !== payload.length) throw new Error("Unexpected calendar item");
+        incomplete = gaps.length > 0;
+        setEarnings(previous => {
+          if (!gaps.length) return rows;
+          // An 8-K filing does not replace a release, even for the same ticker.
+          const symbols = new Set(rows.filter(it => it.status !== "filed").map(it => it.ticker));
+          const retained = previous.filter(it => it.status !== "filed" && it.report_date
+            && gaps.includes(it.report_date) && !symbols.has(it.ticker));
+          return [...rows, ...retained];
+        });
         setEarningsGaps(gaps);
         setEarningsError(null);
-        if (!retry && gaps.length) timer = window.setTimeout(() => loadEarnings(true), 30000);
       } catch {
         if (signal.aborted) return;
-        if (!displayed) setEarningsError("실적 일정을 확인하지 못했습니다.");
-        if (!retry) timer = window.setTimeout(() => loadEarnings(true), 30000);
+        setEarningsError("실적 일정을 불러오지 못했습니다.");
       } finally {
-        if (!signal.aborted) setEarningsLoading(false);
+        if (!signal.aborted) {
+          setEarningsLoading(false);
+          const retry = incomplete && attempts < EARNINGS_RETRY_MS.length;
+          setEarningsRetryPending(retry);
+          if (retry) timer = window.setTimeout(loadEarnings, EARNINGS_RETRY_MS[attempts++]);
+        }
       }
     }
 
@@ -406,7 +420,7 @@ export default function SecFilingDashboard({
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [apiBaseUrl, configReady]);
+  }, [apiBaseUrl, configReady, earningsReload]);
 
   const economicUrl = normalizeBaseUrl(apiBaseUrl);
   useEffect(() => {
@@ -1329,22 +1343,32 @@ export default function SecFilingDashboard({
               </div>
               <p className="text-xs text-slate-600 mb-3">실적 발표 · 경제지표</p>
 
-              {earningsLoading && <p className="text-sm text-slate-500 mt-3">불러오는 중...</p>}
-              {earningsError && (
-                <p role="status" className="text-sm text-red-600 mt-3">{earningsError}</p>
-              )}
-              {!earningsError && earningsGaps.length > 0 && (
-                <p role="status" className="text-xs leading-5 text-amber-800">
-                  {earningsGaps.length === 5 ? "이번 주 Nasdaq 실적 일정을 확인하지 못했습니다."
-                    : `Nasdaq 일정 미확인(미국 기준): ${earningsGaps.join(", ")}`}
-                  {earningsGaps.length === 5 && !filings.length && earnings.length > 0 && " 마지막 조회 결과입니다."}
-                </p>
+              {earningsLoading && <p role="status" className="text-sm text-slate-500 mt-3">실적 일정 조회 중...</p>}
+              {!earningsLoading && (earningsError || earningsGaps.length > 0) && (
+                <div className="mt-3 text-xs leading-5 text-amber-800">
+                  <p role="status">
+                    {earningsError
+                      ? (earnings.length ? "갱신에 실패해 이전 조회 결과를 표시합니다." : earningsError)
+                      : earningsGaps.length === 5 ? "이번 주 Nasdaq 일정을 확인하지 못했습니다."
+                      : `Nasdaq 미확인일(미국 기준): ${earningsGaps.join(", ")}`}
+                    {!earningsError && filings.length > 0 && filings.length === earnings.length
+                      && " 현재 실적 관련 공시만 확인됩니다."}
+                    {!earningsError && earnings.length > filings.length && " 일부 일정은 이전 조회 자료일 수 있습니다."}
+                    {earningsRetryPending && " 자동으로 다시 조회합니다."}
+                  </p>
+                  {!earningsRetryPending && (
+                    <button type="button" className="py-2 font-medium text-blue-700 underline"
+                      onClick={() => { setEarningsLoading(true); setEarningsReload(n => n + 1); }}>
+                      실적 일정 다시 조회
+                    </button>
+                  )}
+                </div>
               )}
               {!earningsLoading && !earningsError && !earningsGaps.length && earnings.length === 0 && (
                 <p className="text-sm text-slate-500 mt-3">이번 주 발표 예정/완료된 실적이 없습니다.</p>
               )}
 
-              {!earningsLoading && !earningsError && (
+              {earnings.length > 0 && (
                 <div className="mt-2 space-y-5">
 
                   {filings.length > 0 && (
