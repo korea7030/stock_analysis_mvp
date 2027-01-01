@@ -668,6 +668,38 @@ def _refresh_ir(today: date) -> None:
         _calendar_cache.set(key, _normalize_earnings_items(list(rows.values())), 3600)
 
 
+def _merge_weekly_earnings(*sources: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Merge normalized weekly batches, most authoritative first. Never splice metrics."""
+    from backend.clients import _is_missing_text
+
+    selected = {}
+    separate = []
+    for rows in sources:
+        for row in rows:
+            symbol = str(row.get("ticker") or "").strip().upper()
+            status = row.get("status")
+            if not symbol or status not in ("upcoming", "reported"):
+                # Related filings are not release dates or results.
+                separate.append(row)
+                continue
+            actual = status == "reported" and any(
+                not _is_missing_text(row.get(field)) for field in ("eps_actual", "revenue_actual")
+            )
+            current = selected.get(symbol)
+            if current is None or (actual and not current[0]):
+                selected[symbol] = (actual, row)
+            elif not actual and not current[0] and status == current[1]["status"] == "upcoming":
+                # Retain a forecast batch only when it agrees with the issuer's date.
+                previous = current[1]
+                if not row.get("report_date") or row["report_date"] != previous.get("report_date"):
+                    continue
+                fields = ("eps_estimate", "revenue_estimate")
+                if (all(_is_missing_text(previous.get(k)) for k in fields)
+                        and any(not _is_missing_text(row.get(k)) for k in fields)):
+                    selected[symbol] = (False, row)
+    return [row for _, row in selected.values()] + separate
+
+
 @app.get("/calendar", response_model=list[dict[str, Any]])
 def calendar(
     request: Request,
@@ -725,17 +757,8 @@ def calendar(
 
     def present(rows):
         enriched = _with_official_actuals(rows, background_tasks)
-        if ir_rows:
-            # Keep 8-K filings separate and never pair consensus EPS with SEC GAAP.
-            by_symbol = {r["ticker"]: r for r in ir_rows}
-            for row in enriched:
-                symbol = str(row.get("ticker") or "").upper()
-                if row.get("status") == "reported" or (row.get("status") != "filed"
-                        and by_symbol.get(symbol, {}).get("status") == "upcoming"
-                        and row.get("report_date") == by_symbol[symbol]["report_date"]):
-                    by_symbol.pop(symbol, None)
-            enriched = list(by_symbol.values()) + [r for r in enriched if r.get("status") == "filed"
-                        or str(r.get("ticker") or "").upper() not in by_symbol]
+        if include_filings:
+            enriched = _merge_weekly_earnings(ir_rows, enriched)
         statuses = _parse_csv_values(status)
         if statuses:
             enriched = [row for row in enriched if str(row.get("status") or "").lower() in statuses]
