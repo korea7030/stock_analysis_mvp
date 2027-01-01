@@ -613,6 +613,11 @@ def _refresh_ir(today: date) -> None:
     week = today - timedelta(days=today.weekday())
     end = week + timedelta(days=6)
     rows = {r["ticker"]: r for r in _calendar_cache.get(key) or [] if r["status"] == "reported"}
+    # Retry incomplete filings without losing verified values on a failed refresh.
+    partial = {symbol: row for symbol, row in rows.items()
+               if row.get("eps_actual") is None or row.get("revenue_actual") is None}
+    for symbol in partial:
+        del rows[symbol]
     try:
         notices, _ = ir.collect_ir_notices()
         for notice in sorted(notices, key=lambda n: n.published_at, reverse=True):
@@ -628,11 +633,13 @@ def _refresh_ir(today: date) -> None:
                     rows[notice.ticker] = row
                 if release.release_date <= today:
                     actual = ir.collect_sec_actual(release)
-                    if actual:
+                    if actual and (actual.diluted_eps is not None or actual.revenue_usd is not None):
+                        eps, revenue = actual.diluted_eps, actual.revenue_usd
                         rows[notice.ticker] = dict(row, status="reported", source="sec-xbrl",
-                            accession=actual.accession, eps_basis="US-GAAP diluted",
+                            accession=actual.accession, eps_basis="US-GAAP diluted" if eps is not None else None,
                             period_end=actual.period_end.isoformat(), filed=actual.filed.isoformat(),
-                            eps_actual=str(actual.diluted_eps), revenue_actual=f"${actual.revenue_usd:,}")
+                            eps_actual=str(eps) if eps is not None else None,
+                            revenue_actual=f"${revenue:,}" if revenue is not None else None)
             except Exception as exc:
                 print(f"[calendar] IR {notice.ticker}: {type(exc).__name__}")
         events, _ = ir.collect_ir_events()
@@ -649,6 +656,14 @@ def _refresh_ir(today: date) -> None:
                     status="upcoming"))
     except Exception as exc:
         print(f"[calendar] IR refresh: {type(exc).__name__}")
+    for symbol, previous in partial.items():
+        current = rows.get(symbol)
+        if not current or current["status"] != "reported":
+            rows[symbol] = previous
+        elif (current["accession"], current["period_end"]) == (previous["accession"], previous["period_end"]):
+            for field in ("eps_actual", "eps_basis", "revenue_actual"):
+                if current.get(field) is None:
+                    current[field] = previous.get(field)
     if rows:
         _calendar_cache.set(key, _normalize_earnings_items(list(rows.values())), 3600)
 

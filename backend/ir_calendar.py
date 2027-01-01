@@ -28,7 +28,13 @@ IR_FEEDS = {
     "XOM": "https://investor.exxonmobil.com/company-information/press-releases/rss",
     "META": "https://investor.atmeta.com/rss/pressrelease.aspx",
     "NFLX": "https://ir.netflix.net/rss/PressRelease.aspx",
-    "BAC": "https://newsroom.bankofamerica.com/rssfeed"
+    "BAC": "https://newsroom.bankofamerica.com/rssfeed",
+    "RBLX": "https://ir.roblox.com/rss/pressrelease.aspx",
+    "ABNB": "https://investors.airbnb.com/rss/pressrelease.aspx",
+    "MU": "https://investors.micron.com/rss/pressrelease.aspx",
+    "BLK": "https://ir.blackrock.com/rss/pressrelease.aspx",
+    "CAT": "https://investors.caterpillar.com/rss/pressrelease.aspx",
+    "VLO": "https://investorvalero.com/rss/pressrelease.aspx",
 }
 _NOTICE = re.compile(
     r"\b(?:(?:to|will) (?:announce|report|release|host)|sets?|(?:re)?schedules?|"
@@ -80,9 +86,11 @@ def _read_feed(ticker: str) -> tuple[IRNotice, ...]:
         title = " ".join(item.findtext("title", "").split())
         if not (_NOTICE.search(title) and _RESULTS.search(title)):
             continue
-        link = item.findtext("link", "").strip().split("#")[0]
-        if urlsplit(link).scheme != "https" or urlsplit(link).netloc != urlsplit(url).netloc:
+        target = urlsplit(item.findtext("link", "").strip())
+        if target.scheme not in {"https", "http"} or target.netloc != urlsplit(url).netloc:
             continue
+        # Some HTTPS feeds still publish same-host HTTP permalinks.
+        link = target._replace(scheme="https", fragment="").geturl()
         try:
             stamp = parsedate_to_datetime(item.findtext("pubDate", ""))
             if stamp.utcoffset() is not None:
@@ -117,12 +125,14 @@ class IRRelease:
 
 _QUARTERS = ("first", "second", "third", "fourth")
 _QUARTER = re.compile(r"\b(?:Q([1-4])|(first|second|third|fourth)[ -]quarter)\b", re.I)
-_YEAR = re.compile(r"\b(?:FY\s*|fiscal (?:year )?)?(20\d{2})\b", re.I)
+_YEAR = re.compile(r"\b(?:and full[ -]year )?(?:FY\s*|fiscal (?:year )?)?(20\d{2})\b", re.I)
 _RELEASE = re.compile(
-    r"\b(?:will|to) (?:report|release|post|announce|publish)\b"
+    r"(?:\b(?:will|to) (?:report|release|post|announce|publish)\b"
     r"(?:(?!conference|webcast|call\b)[^.;]){0,100}?\b(?:results|earnings)\b"
     r"(?: for (?:its |the )?[^.;]{0,50}? ended [a-z]+ \d{1,2}, 20\d{2},?)?"
     r"(?: and business outlook on its investor relations website at [\w.-]+)?"
+    r"|\b(?:financial results|earnings) will be (?:released|announced|published))"
+    r"(?: after market close| before market open)?"
     r"(?: on)?(?: (?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday),?)? "
     r"([a-z]{3,9}\.? \d{1,2})(?:st|nd|rd|th)?\b(?:,? (20\d{2}))?", re.I,
 )
@@ -264,8 +274,8 @@ class SECActual:
     period_end: date
     filed: date
     accession: str
-    diluted_eps: float
-    revenue_usd: float
+    diluted_eps: Optional[float]
+    revenue_usd: Optional[float]
 
 
 _actual_cache: TTLCache[SECActual] = TTLCache(max_entries=256)
@@ -320,8 +330,11 @@ def collect_sec_actual(release: IRRelease) -> Optional[SECActual]:
     if len(groups) != 1:
         return None
     (_, end, filed, accn), amounts = next(iter(groups.items()))
-    if any(len(values) != 1 for values in amounts.values()):
+    # Only a unique value per metric is usable within this filing and period.
+    eps = next(iter(amounts["USD/shares"])) if len(amounts["USD/shares"]) == 1 else None
+    revenue = next(iter(amounts["USD"])) if len(amounts["USD"]) == 1 else None
+    if eps is None and revenue is None:
         return None
-    result = SECActual(ticker, end, filed, accn, amounts["USD/shares"].pop(), amounts["USD"].pop())
-    _actual_cache.set(key, result, 3600)
+    result = SECActual(ticker, end, filed, accn, eps, revenue)
+    _actual_cache.set(key, result, 900 if eps is None or revenue is None else 3600)
     return result
